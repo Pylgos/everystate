@@ -2,7 +2,7 @@
 // produced by the reference Java TLC (tla2tools 1.8.0).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { check, fmt } from '../wasm/everystate.mjs';
+import { check, checkAsync, fmt } from '../wasm/everystate.mjs';
 
 const DIEHARD = `---- MODULE DieHard ----
 EXTENDS Naturals
@@ -148,4 +148,73 @@ test('the WebAssembly command exits 151 for a configuration error and 150 for a 
   assert.equal(spawnSync(process.execPath, [cli, 'Ok.tla'], { cwd: dir }).status, 151);
   assert.equal(spawnSync(process.execPath, [cli, 'Bad.tla'], { cwd: dir }).status, 150);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// A process that lives long (a server, a Worker) calls check() any number of times. The engine frees
+// neither its syntax trees nor its string table, so the wrapper gives every call an instance of its own.
+test('repeated checks keep no memory: every call has a new instance, of the same size', () => {
+  const input = { root: 'DieHard', modules: { DieHard: DIEHARD }, config: 'SPECIFICATION Spec\nINVARIANT TypeOK' };
+  // the instances check() makes, seen through the constructor (only the latest is held on to)
+  const Real = WebAssembly.Instance;
+  let made = 0, last: WebAssembly.Instance | null = null;
+  (WebAssembly as any).Instance = function (module: WebAssembly.Module, imports: WebAssembly.Imports) {
+    made++;
+    return (last = new Real(module, imports));
+  };
+  const size = () => (last!.exports.memory as WebAssembly.Memory).buffer.byteLength;
+  try {
+    check(input);
+    assert.equal(made, 1);
+    const first = size(), sizes = new Set<number>();
+    let warm = 0;
+    for (let i = 1; i <= 250; i++) {
+      const { result } = check(input);
+      assert.deepEqual([result.status, result.generated, result.distinct], ['ok', 97, 16]);
+      sizes.add(size());
+      if (i === 50) warm = process.memoryUsage().rss;
+    }
+    assert.equal(made, 251);
+    // an instance used again would have grown by what the checks before left behind
+    assert.deepEqual([...sizes], [first]);
+    // 200 instances kept alive would be over 300 MB (each has touched more than 1.5 MB of its 65 MB)
+    last = null;
+    const grown = (process.memoryUsage().rss - warm) / 2 ** 20;
+    assert.ok(grown < 64, `resident memory grew by ${grown.toFixed(1)} MB over 200 checks`);
+  } finally {
+    WebAssembly.Instance = Real;
+  }
+});
+
+// Strings are ordered by when they were first seen, and CHOOSE takes the first element: a string
+// table left by an earlier check would change the verdict of this one. TLC (one process per check):
+// First has 3 states generated and 2 distinct; Second violates NotA in its initial state x = "a".
+test('a check does not depend on the checks before it', () => {
+  const first = `---- MODULE First ----\nVARIABLE x\nInit == x = "b"\nNext == x' = IF x = "b" THEN "a" ELSE x\n====`;
+  const second = `---- MODULE Second ----\nVARIABLE x\nInit == x = CHOOSE s \\in {"a", "b"} : TRUE\nNext == x' = x\nNotA == x # "a"\n====`;
+  const a = check({ root: 'First', modules: { First: first }, config: 'INIT Init\nNEXT Next' });
+  assert.deepEqual([a.result.status, a.result.generated, a.result.distinct], ['ok', 3, 2]);
+  const b = check({ root: 'Second', modules: { Second: second }, config: 'INIT Init\nNEXT Next\nINVARIANT NotA' });
+  assert.deepEqual([b.result.status, b.result.name, b.result.trace?.map(t => t.state)], ['invariant-init', 'NotA', [['"a"']]]);
+});
+
+test('checkAsync gives the result of check, on a large stack, with the module given to init()', async () => {
+  const input = { root: 'DieHard', modules: { DieHard: DIEHARD }, config: 'SPECIFICATION Spec\nINVARIANTS TypeOK NotSolved' };
+  assert.deepEqual(await checkAsync(input), check(input));
+  // 3000 nested applications: more than the stack of the main thread holds (and than TLC's default Java stack)
+  const deep = `---- MODULE Deep ----\nEXTENDS Naturals\nVARIABLE x\nRECURSIVE Sum(_)\nSum(n) == IF n = 0 THEN 0 ELSE n + Sum(n - 1)\nInit == x = Sum(3000)\nNext == x' = x\n====`;
+  const d = await checkAsync({ root: 'Deep', modules: { Deep: deep }, config: 'INIT Init\nNEXT Next' });
+  assert.deepEqual([d.result.status, d.result.distinct], ['ok', 1]);
+  // A copy of the wrapper without the .wasm file next to it: the module comes from init(), and the
+  // worker thread of checkAsync is handed it (a worker that compiled its own would look for the file).
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path'), url = await import('node:url');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-wasm-init-'));
+  try {
+    fs.copyFileSync(path.resolve(import.meta.dirname, '../wasm/everystate.mjs'), path.join(dir, 'everystate.mjs'));
+    const copy = await import(url.pathToFileURL(path.join(dir, 'everystate.mjs')).href);
+    await assert.rejects(copy.checkAsync(input));
+    await copy.init(fs.readFileSync(path.resolve(import.meta.dirname, '../wasm/everystate.wasm')));
+    assert.deepEqual(await copy.checkAsync(input), check(input));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -47,6 +47,34 @@ Almost everything is single-threaded by construction: values are `Rc`, the synta
 thread runs the checker on a 1 GB stack (`main.rs`) because deeply recursive TLA+ definitions recurse in
 the evaluator; `eval::check_stack` turns exhaustion into TLC's stack overflow message.
 
+## One check per process
+
+The engine is written for a process that runs one check and ends. Three things rest on that:
+
+- **What is parsed is never freed.** Modules, definitions, the operators of the standard modules and the
+  evaluator are leaked (`modules::leak`, `Box::leak`), so that everything can hold `&'static` references
+  to them. Values hold them too (a lazy function, an operator passed as an argument and a filtered set
+  keep their expression and context), and so do `Model`, `Checker` and the traces of a `CheckResult`,
+  which the public functions return. There is therefore no point at which the engine could free them by
+  itself: it would need the caller's promise that nothing of an earlier check is used again. A worker
+  thread leaves its model and checker behind as well (`par.rs`, `forget`). A check of
+  `skills/formal-verification/example/Charge.tla` leaves 60 kB, a check of 340,000 states with four
+  workers 33 MB.
+- **The string table belongs to the process** (`intern.rs`, `GLOBAL_STRS`) and is never emptied. A second
+  check in the same process inherits the order of the first one's strings (see "String order"), so
+  `CHOOSE` can pick another element and the verdict can differ from that of a process of its own;
+  `test/wasm.test.ts` has two specifications where it would.
+- **Some settings are process-wide**: `eval::CDOT`, `cli::TLC_2_19_NAMES` and `intern::ANY_TYPED` stay
+  set once they are set, and `eval::WORKERS` is that of the last run.
+
+The command is one process per check. From JavaScript, every call gets a new WebAssembly instance
+(`wasm/everystate.mjs`, `instantiate`): its own memory and tables, all gone when the instance is
+collected. `test/wasm.test.ts` checks that no instance is used twice and that memory does not grow over
+a few hundred checks. Using an instance again would save its cost (about 10 ms per call in Node, 2 ms
+in Bun) and bring back the first two points. A native program that runs several checks in one process
+has all three; each check should get a process of its own. To change that, a check needs an owner for
+the string table and the settings as well as for the memory.
+
 ## Source files
 
 | file | owns |
@@ -82,7 +110,7 @@ the evaluator; `eval::check_stack` turns exhaustion into TLC's stack overflow me
 | `src/tshash.rs` | The node identifiers of `-dump dot`, kept bit-identical to the earlier TypeScript engine. |
 | `src/pcal/` | Port of the Java PlusCal translator, class by class (`tokenize`, `parse`, `symtab`, `explode`, `gen`, `trans`); output is byte-identical, including layout and checksums. |
 | `src/wasm.rs` | The exported WebAssembly functions (`es_check`, `es_check_stored`, `es_simulate`, `es_conform`, `es_pcal`), and the state store's SQL run by JavaScript (`JsSql`). |
-| `wasm/everystate.mjs`, `.d.ts` | The JavaScript API over the module; every call runs in a fresh instance. `wasm/cli.mjs` is the command built on it (JSON output only). `wasm/everystate.wasm` is a tracked build output of `wasm/build.sh`. |
+| `wasm/everystate.mjs`, `.d.ts` | The JavaScript API over the module; every call runs in a fresh instance (see "One check per process"), and `checkAsync` in a worker thread that is handed the compiled module. `wasm/cli.mjs` is the command built on it (JSON output only). `wasm/everystate.wasm` is a tracked build output of `wasm/build.sh`. |
 | `bin/everystate.mjs` | What npm installs as `everystate`: runs `native/<platform>-<arch>/everystate` (put there by the release workflow), or `EVERYSTATE_BINARY`, or falls back to `wasm/cli.mjs`. |
 
 ## Labels and subexpression selectors
