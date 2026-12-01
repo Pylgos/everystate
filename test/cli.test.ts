@@ -171,6 +171,29 @@ test('a counterexample rebuilt from released states is the one the search stored
   fs.rmSync(dir, { recursive: true });
 });
 
+// TLC names a part of a PROPERTY that has no name of its own (a conjunct, the body of a quantifier) by
+// where it is written, and a part that is the name of a definition by that name.
+test('the parts of a property are named as TLC names them', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-parts-'));
+  fs.writeFileSync(path.join(dir, 'Parts.tla'), [
+    '---- MODULE Parts ----', 'EXTENDS Naturals', 'VARIABLE x', 'Init == x = 0', "Next == x' = (x + 1) % 3", 'Spec == Init /\\ [][Next]_x', 'Small == x < 2',
+    "Mono == [][x' > x]_x", 'A == x = 0 /\\ [](x < 2)', 'B == x = 0 /\\ []Small', "C == /\\ x = 0", "     /\\ [][x' > x]_x", "D == x = 0 /\\ (x >= 0 /\\ [][x' > x]_x)",
+    "Inner == x >= 0 /\\ [][x' > x]_x", 'E == x = 0 /\\ Inner', "F == \\A i \\in {1, 2} : [][x' > x + i - i]_x", 'G == [](x < 2)', 'Q == x = 0 /\\ Mono', "I == x = 1 /\\ [][x' >= 0]_x", '====', ''].join('\n'));
+  const at = (l: number, a: number, b: number) => `line ${l}, col ${a} to line ${l}, col ${b} of module Parts`;
+  const said: Record<string, string> = {
+    A: `Invariant ${at(9, 15, 23)} is violated.`, B: 'Invariant Small is violated.', C: `Action property ${at(12, 9, 20)} is violated.`, D: `Action property ${at(13, 26, 37)} is violated.`,
+    E: `Action property ${at(14, 20, 31)} is violated.`, F: `Action property ${at(16, 24, 43)} is violated.`, G: 'Invariant G is violated.', Q: 'Action property Mono is violated.',
+    I: `Property ${at(19, 6, 10)} is violated by the initial state:`,
+  };
+  for (const [prop, line] of Object.entries(said)) {
+    fs.writeFileSync(path.join(dir, prop + '.cfg'), `SPECIFICATION Spec\nPROPERTY ${prop}\n`);
+    const r = spawnSync(bin, ['-config', prop + '.cfg', 'Parts.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.stdout.split('\n').find(l => l.startsWith('Error: ')), 'Error: ' + line, prop);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
 // An action property is evaluated only on a step whose values it has not seen (`StepMemo`). What is
 // reported is what evaluating it on every step reports (`-dump` makes the search do that): a violation on
 // a step to a state seen before, after hundreds of steps that were known; an error in `A` on a step that
