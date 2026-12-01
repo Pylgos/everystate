@@ -272,11 +272,12 @@ An action property `[][A]_v` looks at every step, also one to a state seen befor
 search drops no successor early and builds every row. Evaluating the property on each step would
 cost more than finding the step did; most properties read few variables, though, and see the same
 values again and again. `stepmemo.rs` tells from the text which variables `A` reads in each state of
-a step and which `v` reads (`Reads`: it follows definitions, the substitutions of an instance and
-what the names of the property's context stand for, and gives up on ENABLED, a parameter under a
-prime, or an operator that does not give the same every time), and `StepMemo` keeps, by the ids of
-those values, the combinations for which `A` was found true, and those for which it was found false
-while `v` had a value. A step with a known combination is not evaluated (`Checker::step_holds_ids`);
+a step and which `v` reads (`Reads`: it follows definitions, also one that reads a parameter under
+a prime as `Monotonic(x) == x' >= x` does, the substitutions of an instance and what the names of
+the property's context stand for; it gives up on ENABLED, on the parameter of a LAMBDA or of a LET
+operator under a prime, and on an operator that does not give the same every time), and `StepMemo`
+keeps, by the ids of those values, the combinations for which `A` was found true, and those for
+which it was found false while `v` had a value. A step with a known combination is not evaluated (`Checker::step_holds_ids`);
 any other is, in the two parts of `[A]_v` and in TLC's order (`A` first, so an error in `A` is
 reported also on a step that leaves `v` alone). A step that does not satisfy the property is
 evaluated once more by the code that reports it. A memo that knows fewer than one step in eight is

@@ -174,8 +174,8 @@ test('a counterexample rebuilt from released states is the one the search stored
 // An action property is evaluated only on a step whose values it has not seen (`StepMemo`). What is
 // reported is what evaluating it on every step reports (`-dump` makes the search do that): a violation on
 // a step to a state seen before, after hundreds of steps that were known; an error in `A` on a step that
-// leaves the subscript alone (TLC evaluates `A` first); and a refinement through an instance, whose
-// steps mostly leave the substituted variable alone.
+// leaves the subscript alone (TLC evaluates `A` first); a refinement through an instance, whose steps
+// mostly leave the substituted variable alone; and a definition that primes its parameter.
 test('an action property is reported the same when its steps are remembered', async () => {
   const fs = await import('node:fs'), os = await import('node:os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-step-'));
@@ -184,6 +184,8 @@ test('an action property is reported the same when its steps are remembered', as
     StepSeen: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}P == [][x' >= x]_<<x, y>>`,
     StepError: `EXTENDS Naturals, TLC\nVARIABLES x, y, z\n${next}P == [][Assert(y' = y \\/ x < 30, "y moved")]_x`,
     StepRefines: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}A == INSTANCE StepAbs WITH c <- x\nP == A!Spec`,
+    // (an operator that reads its parameter in the second state, used with two arguments)
+    StepParam: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}Mono(v) == v' >= v\nP == [][Mono(y) => Mono(x)]_<<x, y>>`,
   };
   fs.writeFileSync(path.join(dir, 'StepAbs.tla'), "---- MODULE StepAbs ----\nEXTENDS Naturals\nVARIABLE c\nInit == c = 0\nNext == c' = c + 1\nSpec == Init /\\ [][Next]_c\n====\n");
   const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));

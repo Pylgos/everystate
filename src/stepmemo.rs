@@ -5,14 +5,14 @@
 //! few variables only and so see the same values again and again. `StepMemo` remembers, by the ids of
 //! the values a property reads (`hashcons`), the combinations for which it was found to hold; a step
 //! with such a combination is not evaluated. What a property reads is told from its text (`Reads`).
-use crate::ast::{Bound, DefNode, LetDef, LocalDef, Res, E, K, N};
+use crate::ast::{Bound, DefNode, LetDef, LocalDef, Node, Param, Res, E, K, N};
 use crate::eval::{base_of, Bind, Evaluator, C};
 use crate::hashcons::{Id, NOT_INTERNED};
 use crate::intern::Name;
 use crate::model::Pred;
 use crate::modules::Def;
 use crate::value::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 type Keys = HashSet<Vec<Id>, crate::codec::FxBuild>;
@@ -56,7 +56,7 @@ impl StepMemo {
     pub(crate) fn of(ev: &Evaluator, p: &Pred, nvars: usize, props: usize) -> Option<StepMemo> {
         let E::Op(K::BoxAct, a) = &p.e.e else { return None };
         let reads = |n: N| {
-            let mut r = Reads { ev, seen: HashSet::new(), keep: vec![], bound: vec![], entry: false, out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+            let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
             let list = |m: &[bool]| m.iter().enumerate().filter(|x| *x.1).map(|x| x.0 as u32).collect::<Vec<u32>>();
             r.expr(n, false, &p.ctx).then(|| (list(&r.out[0]), list(&r.out[1])))
         };
@@ -135,12 +135,18 @@ struct Reads<'a> {
     ev: &'a Evaluator,
     /// what was looked at, by address: (definition or binding, under a prime, context)
     seen: HashSet<(usize, bool, usize)>,
+    /// A definition with parameters (by address, and context), looked at outside a prime: which of its
+    /// parameters it reads under one, as `Monotonic(x) == x' >= x` does. The argument is then read in
+    /// the second state too, where the definition is used. None while the definition is looked at.
+    under: HashMap<(usize, usize), Option<Vec<bool>>>,
     /// the contexts made here (an address in `seen` is not used again while they live)
     keep: Vec<C>,
     /// the bound variables in scope: a prime leaves their values alone
     bound: Vec<Name>,
     /// the text being looked at (the body of a definition, say) is all under a prime
     entry: bool,
+    /// the parameters of the definition being looked at, and those read under a prime so far
+    params: (&'static [Param], Vec<bool>),
     out: [Vec<bool>; 2],
     /// expressions it may still look at
     left: u32,
@@ -183,9 +189,15 @@ impl Reads<'_> {
                             }
                             _ => false,
                         },
-                        None => d.subst.get().map_or(true, |sd| self.def(sd, primed, &None, false)),
+                        None => d.subst.get().map_or(true, |sd| {
+                            let under = self.def(sd, primed, &None, false);
+                            self.again(under, args, ctx)
+                        }),
                     },
-                    Res::Def(d) => self.def(d, primed, &base_of(ctx), false),
+                    Res::Def(d) => {
+                        let under = self.def(d, primed, &base_of(ctx), false);
+                        self.again(under, args, ctx)
+                    }
                     Res::Local => self.local(n, *name, primed, ctx),
                     Res::None => false,
                 }) && args.iter().all(|a| self.expr(a, primed, ctx))
@@ -195,6 +207,16 @@ impl Reads<'_> {
                 crate::modules::for_children(n, &mut |c| ok = ok && self.expr(c, primed, ctx));
                 ok
             }
+        }
+    }
+    /// The arguments of a definition that reads some of its parameters under a prime (`under`, from
+    /// `def`): those are read in the second state.
+    fn again(&mut self, under: Option<Vec<bool>>, args: &'static [Node], ctx: &C) -> bool {
+        match under {
+            None => false,
+            Some(u) if !u.contains(&true) => true,
+            // (an operator given without its arguments is applied where they cannot be seen)
+            Some(u) => u.len() == args.len() && u.iter().zip(args).all(|(u, a)| !*u || self.expr(a, true, ctx)),
         }
     }
     fn bind(&mut self, bs: &[&'static Bound], body: N, primed: bool, ctx: &C) -> bool {
@@ -222,8 +244,8 @@ impl Reads<'_> {
             if x.name == name {
                 return match &x.val {
                     Bind::Val(v) => self.value(v, primed),
-                    Bind::LetLazy { body, .. } => self.once(Rc::as_ptr(x) as usize, primed, 0) || self.scope(body, primed, &head.cloned()),
-                    Bind::LetOp(d) => self.once(Rc::as_ptr(x) as usize, primed, 0) || self.scope(&d.body, primed, &head.cloned()),
+                    Bind::LetLazy { body, .. } => self.once(Rc::as_ptr(x) as usize, primed, 0) || self.scope(body, primed, &head.cloned(), &[]).is_some(),
+                    Bind::LetOp(d) => self.once(Rc::as_ptr(x) as usize, primed, 0) || self.scope(&d.body, primed, &head.cloned(), &[]).is_some(),
                     Bind::LetInst(_) => false,
                 };
             }
@@ -236,15 +258,23 @@ impl Reads<'_> {
         match n.ld.get() {
             _ if primed == self.entry => true,
             Some(LocalDef::Let(d)) => self.once(d as *const DefNode as usize, true, at(ctx)) || self.expr(&d.body, true, ctx),
-            _ => false,
+            // a parameter of the definition being looked at: noted, for where the definition is used
+            _ => match self.params.0.iter().position(|p| p.name == name) {
+                Some(i) if self.params.0[i].arity == 0 => {
+                    self.params.1[i] = true;
+                    true
+                }
+                _ => false,
+            },
         }
     }
     /// What a name of a context stands for.
     fn value(&mut self, v: &Value, primed: bool) -> bool {
         match v {
-            Value::Thunk(lz) => self.once(Rc::as_ptr(lz) as usize, primed, 0) || self.scope(lz.e, primed, &lz.ctx),
-            Value::Closure(c) => self.once(Rc::as_ptr(c) as usize, primed, 0) || self.scope(c.body, primed, &c.ctx),
-            Value::DefRef(d) => self.def(d.def, primed, &d.base, false),
+            Value::Thunk(lz) => self.once(Rc::as_ptr(lz) as usize, primed, 0) || self.scope(lz.e, primed, &lz.ctx, &[]).is_some(),
+            Value::Closure(c) => self.once(Rc::as_ptr(c) as usize, primed, 0) || self.scope(c.body, primed, &c.ctx, &[]).is_some(),
+            // (its arguments are not at hand here)
+            Value::DefRef(d) => self.def(d.def, primed, &d.base, false).is_some_and(|u| !u.contains(&true)),
             Value::LazyFcn(_) => false,
             _ => true,
         }
@@ -254,29 +284,51 @@ impl Reads<'_> {
         !self.seen.insert((what, primed, ctx))
     }
     /// An expression of another scope: the bound variables around the name that led here are not its.
-    fn scope(&mut self, n: N, primed: bool, ctx: &C) -> bool {
-        let (bound, entry) = (std::mem::take(&mut self.bound), std::mem::replace(&mut self.entry, primed));
+    /// `params`: the parameters of the definition it is the body of. Gives which of them it reads
+    /// under a prime, or None when what it reads cannot be told.
+    fn scope(&mut self, n: N, primed: bool, ctx: &C, params: &'static [Param]) -> Option<Vec<bool>> {
+        let bound = std::mem::take(&mut self.bound);
+        let entry = std::mem::replace(&mut self.entry, primed);
+        let outer = std::mem::replace(&mut self.params, (params, vec![false; params.len()]));
         let ok = self.expr(n, primed, ctx);
         (self.bound, self.entry) = (bound, entry);
-        ok
+        let under = std::mem::replace(&mut self.params, outer).1;
+        ok.then_some(under)
     }
-    /// `via`: reached as the original of an instance (as `Evaluator::expand_def`).
-    fn def(&mut self, d: &'static Def, primed: bool, base: &C, via: bool) -> bool {
+    /// A definition, reached with or without a prime: which of its parameters it reads under a prime
+    /// (see `under`), or None when what it reads cannot be told. `via`: it is the original of an
+    /// instance (as `Evaluator::expand_def`).
+    fn def(&mut self, d: &'static Def, primed: bool, base: &C, via: bool) -> Option<Vec<bool>> {
         let d = match d.over.get() {
             Some(o) if !(via && o.builtin.get().is_none()) => o,
             _ => d,
         };
         if d.builtin.get().is_some() {
-            return crate::compile::builtin_same_again(d);
+            return crate::compile::builtin_same_again(d).then(Vec::new);
         }
         if let Some(inst) = &d.inst {
             if inst.nparams > 0 {
-                return false;
+                return None;
             }
             let env = self.ev.build_env(d, &[], base);
             self.keep.push(env.clone());
             return self.def(inst.orig, primed, &env, true);
         }
-        self.once(d as *const Def as usize, primed, at(base)) || d.body.get().is_some_and(|b| self.scope(b, primed, base))
+        let body = d.body.get()?;
+        let me = d as *const Def as usize;
+        if primed || d.params.is_empty() {
+            // (all of it is in the state its arguments were looked at in)
+            return (self.once(me, primed, at(base)) || self.scope(body, primed, base, &[]).is_some()).then(Vec::new);
+        }
+        match self.under.get(&(me, at(base))) {
+            Some(Some(u)) => return Some(u.clone()),
+            // (a recursive definition, met again inside itself: any of its arguments may be)
+            Some(None) => return Some(vec![true; d.params.len()]),
+            None => {}
+        }
+        self.under.insert((me, at(base)), None);
+        let under = self.scope(body, false, base, &d.params)?;
+        self.under.insert((me, at(base)), Some(under.clone()));
+        Some(under)
     }
 }
