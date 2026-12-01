@@ -96,7 +96,7 @@ the string table and the settings as well as for the memory.
 | `src/eval.rs` | The tree-walking evaluator and enumerator: `eval`, `enumerate`, ENABLED, lazy values. The reference semantics. |
 | `src/compile.rs` | Actions and invariants compiled to closures; the step cache's recording and its on/off policy. |
 | `src/stepcache.rs` | The step cache: its set-associative table of templates and leaves keyed on value ids, the entry format (successors as ids, or as changes with their words), and the memos of changes applied (`Applied`, `Words`, `Located`). |
-| `src/stepmemo.rs` | Action properties in a search on ids: which variables a property reads (`Reads`) and the memo of the value combinations it was found to hold for (`StepMemo`). See "The flat path". |
+| `src/stepmemo.rs` | Action properties and invariants in a search on ids: which variables a predicate reads (`Reads`), the conjuncts of an invariant, and the memo of the value combinations a predicate was found to hold for (`StepMemo`). See "The flat path". |
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
 | `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, graphs, ...), in Rust. Host access goes through `ev.host`. |
 | `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces. |
@@ -312,6 +312,17 @@ evaluated once more by the code that reports it. A memo that knows fewer than on
 dropped and tried again later, at doubling intervals. A property without a memo is evaluated on
 every step, as on rows of values (`step_holds`). With debug assertions every known step is evaluated
 too, and must hold.
+
+An invariant is looked at on every new state, and is treated the same way. It is taken conjunct by
+conjunct (`stepmemo::conjuncts`: a conjunction is taken apart, also behind the name of a definition
+without parameters, so `TypeOK` is one conjunct per variable). The state a step comes from satisfies
+every invariant, so a conjunct that reads nothing the step changed still holds; one that does is
+looked up in its own `StepMemo` by the ids of the values it reads (`Checker::invariants_known`).
+When every conjunct of every invariant is known, the new state takes the path of a state nothing
+looks at: no values are built for it. Otherwise the invariants with a conjunct that is not known
+are evaluated whole, as before, by the code that reports a violation, and the conjuncts are noted
+when they hold. A conjunct whose reads cannot be told, or that may not give the same every time,
+keeps its invariant evaluated on every new state. Initial states are evaluated.
 
 **5. Parallel search (`par.rs`).** Each worker thread builds its own model and evaluator. A level of the
 search is cut into chunks; workers expand states exactly as the sequential loop does (`expand` mirrors the
