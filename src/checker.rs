@@ -1,5 +1,5 @@
 //! Explicit-state breadth-first model checker (port of checker.ts).
-use crate::ast::{E, N};
+use crate::ast::{E, K, N};
 use crate::eval::*;
 use crate::intern::*;
 use crate::model::*;
@@ -734,6 +734,8 @@ pub struct Checker<'a> {
     /// state again only to print a counterexample, and `rebuild_trace` gets it back by taking the steps
     /// of the trace again. `state_at` gives the placeholder `empty` for a state that was released.
     pub(crate) lean: bool,
+    /// The search on ids: one per action property, None for one that is evaluated on every step.
+    step_memo: std::cell::RefCell<Vec<Option<crate::stepmemo::StepMemo>>>,
     /// `lean`: the fingerprint of every state, by which `rebuild_trace` knows a state again. (The
     /// fingerprint set then holds no ids: see `FpSet`.)
     pub(crate) fp_of: Vec<u64>,
@@ -825,16 +827,12 @@ impl<'a> Checker<'a> {
             cur_level: 0,
             empty: StateData::blank(0),
             plans: if crate::compile::enabled() { Some(crate::compile::compile(model, ext.is_none())) } else { None },
-            flat: !opts_record
-                && model.constraints.is_empty()
-                && model.action_constraints.is_empty()
-                && model.implied_actions.is_empty()
-                && model.view.is_none()
-                && model.symmetry.is_none(),
+            flat: !opts_record && model.constraints.is_empty() && model.action_constraints.is_empty() && model.view.is_none() && model.symmetry.is_none(),
             idmode: false,
             store: IdStore { nv: model.vars.len(), ..Default::default() },
             ext,
             lean: false,
+            step_memo: Default::default(),
             fp_of: vec![],
             level_end: usize::MAX,
             last_progress: 0.0,
@@ -978,13 +976,21 @@ impl<'a> Checker<'a> {
     }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
+    /// (With action properties every step is still looked at, also one to a known state:
+    /// `step_holds_ids` on rows of ids, `step_holds` on rows of values.)
     pub(crate) fn is_flat(&self) -> bool {
         self.flat
     }
     /// EVERYSTATE_EVAL_STATS: what the compiled evaluator and the step cache of this checker did.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn eval_report(&self) -> Option<String> {
-        self.plans.as_ref().filter(|_| std::env::var_os("EVERYSTATE_EVAL_STATS").is_some()).map(|p| p.report())
+        self.plans.as_ref().filter(|_| std::env::var_os("EVERYSTATE_EVAL_STATS").is_some()).map(|p| {
+            let mut out = p.report();
+            for (p, m) in self.model.implied_actions.iter().zip(self.step_memo.borrow().iter()) {
+                out += &format!("action property {}: {}\n", p.name, m.as_ref().map_or("evaluated on every step".into(), |m| m.report()));
+            }
+            out
+        })
     }
     /// Temporal properties are checked during the search: a periodic liveness check is due at some
     /// state, or safety-shaped properties are checked as each state is expanded. The parallel search
@@ -1715,6 +1721,86 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// The action properties on the step from `s` (state `sid`) to `t` by action `ai`: None when they
+    /// hold, else the result that ends the search. `new`: `t` is a new state, not yet in the queue count.
+    fn step_holds(&self, s: &StateRef, t: &StateRef, sid: usize, ai: usize, id: i64, new: bool) -> Option<CheckResult> {
+        self.model.implied_actions.iter().find_map(|p| self.step_holds_one(p, s, t, sid, ai, id, new))
+    }
+    fn step_holds_one(&self, p: &Pred, s: &StateRef, t: &StateRef, sid: usize, ai: usize, id: i64, new: bool) -> Option<CheckResult> {
+        match self.eval_pred(p, s, Some(t)) {
+            Err(e) => Some(self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), Some(self.trace_plus(sid, t, ai, id)))),
+            Ok(false) => {
+                let mut r = self.result("action-property");
+                r.name = Some(p.name.clone());
+                r.trace = Some(self.trace_plus(sid, t, ai, id));
+                if new {
+                    r.queue = r.queue.saturating_sub(1);
+                }
+                Some(r)
+            }
+            Ok(true) => None,
+        }
+    }
+    /// The search on ids: gives the state being expanded (`sid`) its values, unless it has them (`full`).
+    fn fill_state(&self, s: &StateRef, full: &Cell<bool>, sid: usize) {
+        if !full.replace(true) {
+            let row = self.store.row(sid);
+            s.refill(|v| v.extend(self.store.values(row)));
+        }
+    }
+    /// `step_holds` in a search on ids, which has the two states of a step as rows of ids (`ids`: of
+    /// `s`, of the successor, and what the latter's ids mean). A property is evaluated only on a step
+    /// that `StepMemo` does not know. Only then are the values of `s` made (`fill`) and those of the
+    /// successor: `t`, or `buf` when no state was built for it. `fail`: evaluates a property that was
+    /// not found to hold, and gives what ends the search if it does not.
+    pub(crate) fn step_holds_ids<T>(&self, s: &StateRef, fill: &dyn Fn(), t: Option<&StateRef>, buf: &mut StateRef, ids: (&[crate::hashcons::Id], &[crate::hashcons::Id], &crate::stepcache::Rows), fail: impl Fn(&Pred, &StateRef) -> Option<T>) -> Option<T> {
+        let (cur, row, rows) = ids;
+        let props = &self.model.implied_actions;
+        let mut memo = self.step_memo.borrow_mut();
+        if memo.len() != props.len() {
+            *memo = props.iter().map(|p| crate::stepmemo::StepMemo::of(self.ev, p, self.nvars, props.len())).collect();
+        }
+        let mut made = false;
+        for (p, memo) in props.iter().zip(memo.iter_mut()) {
+            // (with debug assertions a known step is evaluated all the same, and must hold)
+            let known = memo.as_mut().is_some_and(|m| m.known(cur, row));
+            if known && !cfg!(debug_assertions) {
+                continue;
+            }
+            fill();
+            if t.is_none() && !made {
+                // (the buffer is used again unless something kept it: ours and the evaluator's make two)
+                if Rc::strong_count(buf) > 2 {
+                    *buf = StateData::blank(self.nvars);
+                }
+                buf.refill(|v| v.extend(row.iter().map(|&x| rows.value(x))));
+                made = true;
+            }
+            let t = t.unwrap_or(buf);
+            if known {
+                assert!(matches!(self.eval_pred(p, s, Some(t)), Ok(true)), "action property {}: a step known to satisfy it does not", p.name);
+                continue;
+            }
+            // (`[A]_v`, in its two parts: a step that satisfies it is noted with what `A` gave)
+            if let (Some(m), E::Op(K::BoxAct, a)) = (memo.as_mut(), &p.e.e) {
+                let ev = self.ev;
+                ev.set_state(s, Some(t));
+                ev.init_mode.set(false);
+                ev.prime_depth.set(0);
+                ev.call_depth.set(0);
+                ev.n_assigned.set(0);
+                if let Ok((a, true)) = ev.with_pair(|| ev.box_act(a, &p.ctx)) {
+                    m.note(a, cur, row);
+                    continue;
+                }
+            }
+            // (also a step found not to satisfy a property with a memo: evaluated again, for the report)
+            if let Some(r) = fail(p, t) {
+                return Some(r);
+            }
+        }
+        None
+    }
     /// An invariant in a state: compiled code when there is some and it succeeds, else the tree-walker.
     pub(crate) fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {
         if let Some(plans) = &self.plans {
@@ -1798,8 +1884,8 @@ impl<'a> Checker<'a> {
                 r = self.error(format!("The counterexample could not be rebuilt.\n{}", self.describe_err(&e, false)), None);
             }
         }
-        if let (Some(p), true) = (&self.plans, std::env::var_os("EVERYSTATE_EVAL_STATS").is_some()) {
-            eprint!("{}", p.report());
+        if let Some(report) = self.eval_report() {
+            eprint!("{}", report);
         }
         r
     }
@@ -1819,7 +1905,8 @@ impl<'a> Checker<'a> {
         let parallel = self.par.is_some();
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
-        self.idmode = self.flat && !parallel && self.ext.is_none();
+        self.idmode = self.is_flat() && !parallel && self.ext.is_none();
+        let props = !m.implied_actions.is_empty();
         // (the steps of a trace are taken again only when that can have no effect, and the states are
         // all kept when something reads them later: the recorded graph of temporal properties and -dump)
         self.lean = !self.opts.record_graph
@@ -1846,6 +1933,10 @@ impl<'a> Checker<'a> {
         // the row of a successor noted as a recipe (`compile::cached_rows`), when it is a new state
         let mut recipe_row: Vec<crate::hashcons::Id> = vec![];
         let mut idbuf = StateData::blank(nv);
+        // id mode: the state being expanded has its values
+        let s_full = Cell::new(false);
+        // with action properties: the successor of a step to a state seen before
+        let mut stepbuf = StateData::blank(nv);
         let mut row_fps: Vec<Option<u64>> = vec![];
         let record = self.opts.record_graph;
         let ev = self.ev;
@@ -1892,6 +1983,7 @@ impl<'a> Checker<'a> {
                 if Rc::strong_count(&idbuf) > 2 {
                     idbuf = StateData::blank(nv);
                 }
+                s_full.set(false);
                 idbuf.clone()
             } else if let Some(st) = &mut self.ext {
                 match st.next(sid) {
@@ -1913,14 +2005,11 @@ impl<'a> Checker<'a> {
             let generated = if idmode {
                 let r = match self.store.parent_terms(&cur_ids, nv, &mut pterms) {
                     Ok(()) => {
-                        let store = &self.store;
-                        let fill = || {
-                            let row = store.row(sid);
-                            s.refill(|v| v.extend(store.values(row)));
-                        };
-                        // (a graph is recorded with every successor's id: none is dropped)
+                        let fill = || self.fill_state(&s, &s_full, sid);
+                        // (a graph is recorded with every successor's id, and an action property looks at
+                        // every step: no successor is dropped)
                         let fpx = pterms.fp_ctx(&self.fps);
-                        self.successors_ids(&s, Some(&fill), &mut cur_ids, &idrows, if record { None } else { Some(&fpx) })
+                        self.successors_ids(&s, Some(&fill), &mut cur_ids, &idrows, if record || props { None } else { Some(&fpx) })
                     }
                     Err(e) => Err(e),
                 };
@@ -1971,7 +2060,8 @@ impl<'a> Checker<'a> {
                 let ai = succ_act[i] as usize;
                 let mut known_fp: Option<u64> = None;
                 let t = if idmode {
-                    if row_fps[i].is_some_and(|fp| self.fps.contains(fp)) {
+                    let seen = row_fps[i].is_some_and(|fp| self.fps.contains(fp));
+                    if seen && !props {
                         self.generated += 1;
                         continue;
                     }
@@ -1987,11 +2077,7 @@ impl<'a> Checker<'a> {
                     if !built {
                         // (its changes did not apply after all: the successors of the state are found
                         // again, each with its row, in the same order, and this one is taken again)
-                        let store = &self.store;
-                        let fill = || {
-                            let row = store.row(sid);
-                            s.refill(|v| v.extend(store.values(row)));
-                        };
+                        let fill = || self.fill_state(&s, &s_full, sid);
                         if let Err(e) = self.successors_ids(&s, Some(&fill), &mut cur_ids, &idrows, None) {
                             return self.error(self.describe_err(&e, true), Some(self.trace_to(sid)));
                         }
@@ -2003,6 +2089,16 @@ impl<'a> Checker<'a> {
                     self.generated += 1;
                     let r = idrows.borrow();
                     let row: &[crate::hashcons::Id] = r.row(i, nv).unwrap_or(&recipe_row);
+                    if seen {
+                        // (only an action property looks at this step)
+                        ev.stats.generated.set(self.generated as i64);
+                        self.set_level(lvl);
+                        let res = self.step_holds_ids(&s, &|| self.fill_state(&s, &s_full, sid), None, &mut stepbuf, (&cur_ids, row, &r), |p, t| self.step_holds_one(p, &s, t, sid, ai, -1, false));
+                        if let Some(res) = res {
+                            return res;
+                        }
+                        continue;
+                    }
                     match row_fps[i] {
                         Some(fp) if m.invariants.is_empty() => {
                             // a new state that nothing looks at: no values are built for it
@@ -2019,6 +2115,15 @@ impl<'a> Checker<'a> {
                             fresh += 1;
                             ev.stats.distinct.set(self.states.len() as i64);
                             ev.stats.queue.set(self.states.len() as i64 - self.head as i64);
+                            if props {
+                                ev.stats.generated.set(self.generated as i64);
+                                self.set_level(lvl);
+                                let id = self.states.len() as i64 - 1;
+                                let res = self.step_holds_ids(&s, &|| self.fill_state(&s, &s_full, sid), None, &mut stepbuf, (&cur_ids, row, &r), |p, t| self.step_holds_one(p, &s, t, sid, ai, id, true));
+                                if let Some(res) = res {
+                                    return res;
+                                }
+                            }
                             continue;
                         }
                         Some(fp) => known_fp = Some(fp),
@@ -2029,8 +2134,22 @@ impl<'a> Checker<'a> {
                     self.generated += 1;
                     let row = &rows[i * nv..(i + 1) * nv];
                     match self.row_fingerprint(&s, &pterms, row) {
-                        // seen before: nothing else looks at this successor, so no state is built for it
-                        Ok(fp) if self.fps.contains(fp) => continue,
+                        // seen before: only an action property looks at this successor, in a state that
+                        // is used again for the next one (unless something has kept it)
+                        Ok(fp) if self.fps.contains(fp) => {
+                            if !m.implied_actions.is_empty() {
+                                if Rc::strong_count(&stepbuf) > 2 {
+                                    stepbuf = StateData::blank(nv);
+                                }
+                                stepbuf.refill_from(row);
+                                ev.stats.generated.set(self.generated as i64);
+                                self.set_level(lvl);
+                                if let Some(r) = self.step_holds(&s, &stepbuf, sid, ai, -1, false) {
+                                    return r;
+                                }
+                            }
+                            continue;
+                        }
                         Ok(fp) => known_fp = Some(fp),
                         Err(_) => {} // reported below, as when every successor is a state
                     }
@@ -2153,22 +2272,15 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.set_level(lvl);
-                for p in &m.implied_actions {
-                    match self.eval_pred(p, &s, Some(&t)) {
-                        Err(e) => {
-                            return self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), Some(self.trace_plus(sid, &t, ai, id)));
-                        }
-                        Ok(false) => {
-                            let mut r = self.result("action-property");
-                            r.name = Some(p.name.clone());
-                            r.trace = Some(self.trace_plus(sid, &t, ai, id));
-                            if in_model && unseen {
-                                r.queue = r.queue.saturating_sub(1);
-                            }
-                            return r;
-                        }
-                        Ok(true) => {}
-                    }
+                let res = if idmode && props {
+                    let r = idrows.borrow();
+                    let row = r.row(i, nv).unwrap_or(&recipe_row);
+                    self.step_holds_ids(&s, &|| self.fill_state(&s, &s_full, sid), Some(&t), &mut stepbuf, (&cur_ids, row, &r), |p, t| self.step_holds_one(p, &s, t, sid, ai, id, in_model && unseen))
+                } else {
+                    self.step_holds(&s, &t, sid, ai, id, in_model && unseen)
+                };
+                if let Some(r) = res {
+                    return r;
                 }
             }
             self.note_outdeg(fresh);

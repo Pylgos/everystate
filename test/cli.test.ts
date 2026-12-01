@@ -170,3 +170,39 @@ test('a counterexample rebuilt from released states is the one the search stored
   assert.match(trace(spawnSync(bin, ['LeanView.tla'], { cwd: dir, encoding: 'utf8' }).stdout), /State 1: <Initial predicate>\n\/\\ h = 0\n\/\\ x = 10\n\nState 2: [^\n]*\n\/\\ h = 3\n\/\\ x = 11\n/);
   fs.rmSync(dir, { recursive: true });
 });
+
+// An action property is evaluated only on a step whose values it has not seen (`StepMemo`). What is
+// reported is what evaluating it on every step reports (`-dump` makes the search do that): a violation on
+// a step to a state seen before, after hundreds of steps that were known; an error in `A` on a step that
+// leaves the subscript alone (TLC evaluates `A` first); a refinement through an instance, whose steps
+// mostly leave the substituted variable alone; and a definition that primes its parameter.
+test('an action property is reported the same when its steps are remembered', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-step-'));
+  const next = "Init == x = 0 /\\ y = 0 /\\ z = 0\nNext == \\/ x < 40 /\\ x' = x + 1 /\\ UNCHANGED <<y, z>>\n        \\/ y' = (y + 1) % 5 /\\ UNCHANGED <<x, z>>\n        \\/ z' = 1 - z /\\ UNCHANGED <<x, y>>\n        \\/ x = 40 /\\ y = 4 /\\ x' = 39 /\\ UNCHANGED <<y, z>>\n";
+  const specs: Record<string, string> = {
+    StepSeen: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}P == [][x' >= x]_<<x, y>>`,
+    StepError: `EXTENDS Naturals, TLC\nVARIABLES x, y, z\n${next}P == [][Assert(y' = y \\/ x < 30, "y moved")]_x`,
+    StepRefines: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}A == INSTANCE StepAbs WITH c <- x\nP == A!Spec`,
+    // (an operator that reads its parameter in the second state, used with two arguments)
+    StepParam: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}Mono(v) == v' >= v\nP == [][Mono(y) => Mono(x)]_<<x, y>>`,
+  };
+  fs.writeFileSync(path.join(dir, 'StepAbs.tla'), "---- MODULE StepAbs ----\nEXTENDS Naturals\nVARIABLE c\nInit == c = 0\nNext == c' = c + 1\nSpec == Init /\\ [][Next]_c\n====\n");
+  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));
+  for (const [name, body] of Object.entries(specs)) {
+    fs.writeFileSync(path.join(dir, name + '.tla'), `---- MODULE ${name} ----\n${body}\n====\n`);
+    fs.writeFileSync(path.join(dir, name + '.cfg'), 'INIT Init\nNEXT Next\nPROPERTY P\n');
+    const run = (args: string[], env: Record<string, string> = {}) => spawnSync(bin, [...args, name + '.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+    const every = run(['-dump', path.join(dir, name + '.dump')]);
+    assert.notEqual(every.status, 0, name);
+    assert.match(report(every.stdout), /State 30: /, name);
+    for (const [args, env] of [[[], {}], [[], { EVERYSTATE_EVAL: 'tree' }], [[], { EVERYSTATE_STEP_CACHE: 'off' }], [['-workers', '2'], { EVERYSTATE_PAR_MIN: '1' }]] as [string[], Record<string, string>][]) {
+      const r = run(args, env);
+      assert.equal(r.status, every.status, `${name} ${args.join(' ')} ${JSON.stringify(env)}`);
+      assert.equal(report(r.stdout), report(every.stdout), `${name} ${args.join(' ')} ${JSON.stringify(env)}`);
+    }
+    // (the steps were known, not evaluated: else this test compares the old path with itself)
+    assert.match(run([], { EVERYSTATE_EVAL_STATS: '1' }).stderr, /action property [^\n]*: reads [^\n]* [1-9]\d+ known/, name);
+  }
+  fs.rmSync(dir, { recursive: true });
+});

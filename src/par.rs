@@ -40,7 +40,7 @@ use crate::host::Host;
 use crate::intern::*;
 use crate::model::{build_model, Model};
 use crate::value::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hasher as StdHasher;
 use std::rc::Rc;
@@ -623,8 +623,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
     if ck.is_flat() && !flags.record {
         // As the sequential loop in flat mode: the successors are rows of a buffer, their fingerprints
         // are the parent's with the changed variables replaced, and a state is built (for the
-        // invariants) only for a successor that may be new. There are no constraints and no action
-        // properties in this mode.
+        // invariants) only for a successor that may be new. There are no constraints in this mode.
         let nv = ck.model.vars.len();
         if !scratch.cur.is_empty() {
             return expand_ids(ck, s, sb, lvl, fps, local, firsts, numbers, de, out, flags, scratch);
@@ -666,6 +665,14 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 }
             }
             level.set(lvl as i64);
+            if !m.implied_actions.is_empty() {
+                // (an action property looks at every step, also one to a known state)
+                let t = reused(&mut scratch.step, nv);
+                t.refill_from(row);
+                if m.implied_actions.iter().any(|p| !matches!(ck.eval_pred(p, s, Some(&t)), Ok(true))) {
+                    return Some(Event::Check);
+                }
+            }
         }
         if acts.is_empty() && flags.check_deadlock {
             return Some(Event::Check);
@@ -764,8 +771,16 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
     }
     let fpx = scratch.terms.fp_ctx(fps);
     let ids_now: Vec<crate::hashcons::Id> = if lazy { cur.clone() } else { vec![] };
-    let fill = || s.refill(|v| v.extend(ids_now.iter().map(|&x| crate::hashcons::value(x))));
-    if ck.successors_ids(s, if lazy { Some(&fill) } else { None }, cur, &scratch.idrows, Some(&fpx)).is_err() {
+    // (the parent has its values, or gets them when something needs them)
+    let full = Cell::new(!lazy);
+    let fill = || {
+        if !full.replace(true) {
+            s.refill(|v| v.extend(ids_now.iter().map(|&x| crate::hashcons::value(x))));
+        }
+    };
+    // (an action property looks at every step, also one to a known state: no successor is dropped)
+    let props = !m.implied_actions.is_empty();
+    if ck.successors_ids(s, if lazy { Some(&fill) } else { None }, cur, &scratch.idrows, if props { None } else { Some(&fpx) }).is_err() {
         return Some(Event::Check);
     }
     let extra = ev.extra_generated.replace(0);
@@ -801,6 +816,25 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
     }
     level.set(lvl as i64 + 1);
     for i in 0..n {
+        if props {
+            let row: &[crate::hashcons::Id] = match rows.row(i, nv) {
+                Some(row) => row,
+                None => {
+                    let rc = rows.meta.recipe_of(i).expect("a successor without a row is a recipe");
+                    if !ck.build_recipe(rc, cur, &mut scratch.recipe_row) {
+                        return Some(Event::Check);
+                    }
+                    &scratch.recipe_row
+                }
+            };
+            let buf = scratch.step.get_or_insert_with(|| StateData::blank(nv));
+            level.set(lvl as i64);
+            let bad = ck.step_holds_ids(s, &fill, None, buf, (cur, row, &rows), |p, t| (!matches!(ck.eval_pred(p, s, Some(t)), Ok(true))).then_some(()));
+            level.set(lvl as i64 + 1);
+            if bad.is_some() {
+                return Some(Event::Check);
+            }
+        }
         let fp = match scratch.fps[i] {
             Some(fp) => fp,
             None => return Some(Event::Check),
@@ -1030,19 +1064,25 @@ struct Scratch {
     pnums: Vec<u32>,
     tmp2: Vec<u8>,
     blank: Option<StateRef>,
+    /// with action properties: the successor of the step being looked at
+    step: Option<StateRef>,
+}
+/// The state of `slot`, to be given other values: another one when something kept it.
+fn reused(slot: &mut Option<StateRef>, nv: usize) -> StateRef {
+    match slot {
+        // (ours plus the evaluator's make two)
+        Some(b) if Rc::strong_count(b) <= 2 => b.clone(),
+        _ => {
+            let b = StateData::blank(nv);
+            *slot = Some(b.clone());
+            b
+        }
+    }
 }
 impl Scratch {
     /// A state without values (filled when something needs them), reused unless something kept it.
     fn blank_state(&mut self, nv: usize) -> StateRef {
-        match &self.blank {
-            // (ours plus the evaluator's make two)
-            Some(b) if Rc::strong_count(b) <= 2 => b.clone(),
-            _ => {
-                let b = StateData::blank(nv);
-                self.blank = Some(b.clone());
-                b
-            }
-        }
+        reused(&mut self.blank, nv)
     }
 }
 

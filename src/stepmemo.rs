@@ -1,0 +1,334 @@
+//! Action properties in the search on ids.
+//!
+//! An action property `[A]_v` is looked at on every step of the search, also a step to a state seen
+//! before. Evaluating it each time costs more than finding the step did, yet most properties read a
+//! few variables only and so see the same values again and again. `StepMemo` remembers, by the ids of
+//! the values a property reads (`hashcons`), the combinations for which it was found to hold; a step
+//! with such a combination is not evaluated. What a property reads is told from its text (`Reads`).
+use crate::ast::{Bound, DefNode, LetDef, LocalDef, Node, Param, Res, E, K, N};
+use crate::eval::{base_of, Bind, Evaluator, C};
+use crate::hashcons::{Id, NOT_INTERNED};
+use crate::intern::Name;
+use crate::model::Pred;
+use crate::modules::Def;
+use crate::value::Value;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+type Keys = HashSet<Vec<Id>, crate::codec::FxBuild>;
+
+pub(crate) struct StepMemo {
+    /// the variables `v` reads
+    sub: Vec<u32>,
+    /// the variables `A` reads in the first state of a step, and in the second
+    cur: Vec<u32>,
+    nxt: Vec<u32>,
+    /// how many combinations each of the two sets may hold
+    max: usize,
+    /// the combinations for which `A` is true
+    holds: Keys,
+    /// those (followed by the ids of `sub`) for which `A` is false and `v` has a value: a step that
+    /// leaves `v` alone then satisfies the property. (TLC evaluates `A` first, so an error in `A` is
+    /// reported also on such a step: only combinations that were evaluated are known.)
+    quiet: Keys,
+    /// the combination of the step last asked about; `keyed`: it has one
+    key: Vec<Id>,
+    keyed: bool,
+    /// steps asked about and steps known since the last look at the two, steps not to ask about until
+    /// the next try, and how many that will be after another try that did not pay
+    asked: u32,
+    hits: u32,
+    pause: u64,
+    wait: u64,
+    /// (EVERYSTATE_EVAL_STATS: the same two counts, before the last look)
+    total: (u64, u64),
+}
+impl StepMemo {
+    /// The combinations remembered for all the action properties of a model, in each of the two sets:
+    /// a property has its share, and a step with a combination beyond it is evaluated.
+    const ROOM: usize = 1 << 18;
+    /// Every so many steps: when fewer than one in eight was known, the combinations are dropped and
+    /// the property is evaluated on every step for a while (twice as long after each such try).
+    const WINDOW: u32 = 1 << 13;
+
+    /// None when what the property reads cannot be told, or evaluating it twice might not give the same.
+    /// `props`: how many action properties the model has.
+    pub(crate) fn of(ev: &Evaluator, p: &Pred, nvars: usize, props: usize) -> Option<StepMemo> {
+        let E::Op(K::BoxAct, a) = &p.e.e else { return None };
+        let reads = |n: N| {
+            let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+            let list = |m: &[bool]| m.iter().enumerate().filter(|x| *x.1).map(|x| x.0 as u32).collect::<Vec<u32>>();
+            r.expr(n, false, &p.ctx).then(|| (list(&r.out[0]), list(&r.out[1])))
+        };
+        let ((cur, nxt), (sub, primed)) = (reads(&a[0])?, reads(&a[1])?);
+        if !primed.is_empty() {
+            return None;
+        }
+        Some(StepMemo { sub, cur, nxt, max: (Self::ROOM / props.max(1)).max(1 << 10), holds: Keys::default(), quiet: Keys::default(), key: vec![], keyed: false, asked: 0, hits: 0, pause: 0, wait: Self::WINDOW as u64, total: (0, 0) })
+    }
+    /// `v` is the same in both states of the step, by the ids of what it reads.
+    fn still(&self, cur: &[Id], row: &[Id]) -> bool {
+        self.sub.iter().all(|&k| cur[k as usize] == row[k as usize] && cur[k as usize] < NOT_INTERNED)
+    }
+    /// Whether the step from the state with ids `cur` to the one with ids `row` is known to satisfy the
+    /// property.
+    pub(crate) fn known(&mut self, cur: &[Id], row: &[Id]) -> bool {
+        self.keyed = false;
+        if self.pause > 0 {
+            self.pause -= 1;
+            return false;
+        }
+        self.key.clear();
+        self.key.extend(self.cur.iter().map(|&k| cur[k as usize]).chain(self.nxt.iter().map(|&k| row[k as usize])));
+        if self.key.iter().any(|&x| x >= NOT_INTERNED) {
+            return false;
+        }
+        self.keyed = true;
+        let mut yes = self.holds.contains(&self.key);
+        if !yes && !self.quiet.is_empty() && self.still(cur, row) {
+            let n = self.key.len();
+            self.key.extend(self.sub.iter().map(|&k| cur[k as usize]));
+            yes = self.quiet.contains(&self.key);
+            self.key.truncate(n);
+        }
+        self.asked += 1;
+        self.hits += yes as u32;
+        if self.asked == Self::WINDOW {
+            if self.hits < Self::WINDOW / 8 {
+                (self.holds, self.quiet) = Default::default();
+                self.pause = self.wait;
+                self.wait = self.wait.saturating_mul(2);
+            } else {
+                self.wait = Self::WINDOW as u64;
+            }
+            self.total = (self.total.0 + self.asked as u64, self.total.1 + self.hits as u64);
+            (self.asked, self.hits) = (0, 0);
+        }
+        yes
+    }
+    /// The step `known` was last asked about satisfies the property: with `A` true (`a`), or with `A`
+    /// false and `v` the same in both states.
+    pub(crate) fn note(&mut self, a: bool, cur: &[Id], row: &[Id]) {
+        if !self.keyed || self.pause > 0 {
+            return;
+        }
+        if a {
+            if self.holds.len() < self.max {
+                self.holds.insert(self.key.clone());
+            }
+        } else if self.quiet.len() < self.max && self.still(cur, row) {
+            let mut k = self.key.clone();
+            k.extend(self.sub.iter().map(|&k| cur[k as usize]));
+            self.quiet.insert(k);
+        }
+    }
+    pub(crate) fn report(&self) -> String {
+        let (asked, hits) = (self.total.0 + self.asked as u64, self.total.1 + self.hits as u64);
+        format!("reads {} + {} variables, {} in the subscript; {} steps asked about, {} known; {} + {} combinations", self.cur.len(), self.nxt.len(), self.sub.len(), asked, hits, self.holds.len(), self.quiet.len())
+    }
+}
+
+/// Which variables evaluating an expression on a step may read: `out[0]` in the first state, `out[1]`
+/// in the second. It follows what the evaluator would: definitions, the substitutions of an instance,
+/// and what the names of a context stand for.
+struct Reads<'a> {
+    ev: &'a Evaluator,
+    /// what was looked at, by address: (definition or binding, under a prime, context)
+    seen: HashSet<(usize, bool, usize)>,
+    /// A definition with parameters (by address, and context), looked at outside a prime: which of its
+    /// parameters it reads under one, as `Monotonic(x) == x' >= x` does. The argument is then read in
+    /// the second state too, where the definition is used. None while the definition is looked at.
+    under: HashMap<(usize, usize), Option<Vec<bool>>>,
+    /// the contexts made here (an address in `seen` is not used again while they live)
+    keep: Vec<C>,
+    /// the bound variables in scope: a prime leaves their values alone
+    bound: Vec<Name>,
+    /// the text being looked at (the body of a definition, say) is all under a prime
+    entry: bool,
+    /// the parameters of the definition being looked at, and those read under a prime so far
+    params: (&'static [Param], Vec<bool>),
+    out: [Vec<bool>; 2],
+    /// expressions it may still look at
+    left: u32,
+}
+fn at(c: &C) -> usize {
+    c.as_ref().map_or(0, |c| Rc::as_ptr(c) as usize)
+}
+impl Reads<'_> {
+    /// False when it cannot be told, or the expression has an operator that does not give the same
+    /// every time (`compile::same_again`).
+    fn expr(&mut self, n: N, primed: bool, ctx: &C) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        match &n.e {
+            E::Op(K::Prime, a) => self.expr(&a[0], true, ctx),
+            E::Op(K::Unchanged, a) => !primed && self.expr(&a[0], false, ctx) && self.expr(&a[0], true, ctx),
+            E::Op(K::BoxAct | K::AngleAct, a) => !primed && self.expr(&a[0], false, ctx) && self.expr(&a[1], false, ctx) && self.expr(&a[1], true, ctx),
+            E::Op(K::Enabled | K::Cdot | K::Always | K::Eventually | K::LeadsTo | K::Wf | K::Sf | K::Guarantee, _) => false,
+            E::TQuant { .. } | E::StepRef | E::AssumeProve => false,
+            E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => self.bind(&bounds.iter().collect::<Vec<_>>(), body, primed, ctx),
+            E::SetMap { e, bounds } => self.bind(&bounds.iter().collect::<Vec<_>>(), e, primed, ctx),
+            E::Choose { bound, body } | E::SetFilter { bound, pred: body } => self.bind(&[bound], body, primed, ctx),
+            E::Let { defs, body } => {
+                defs.iter().all(|d| match d {
+                    LetDef::Def(d) => self.expr(&d.body, primed, ctx),
+                    LetDef::Inst(_) => false,
+                }) && self.expr(body, primed, ctx)
+            }
+            E::App { name, args, r, .. } => {
+                (match r.get() {
+                    Res::Decl(d) => match self.ev.env_lookup(&base_of(ctx), *name) {
+                        // (inside an instance: what was substituted for the name)
+                        Some(v) => self.value(&v, primed),
+                        None if d.is_var => match usize::try_from(d.idx.get()) {
+                            Ok(i) if i < self.out[0].len() => {
+                                self.out[primed as usize][i] = true;
+                                true
+                            }
+                            _ => false,
+                        },
+                        None => d.subst.get().map_or(true, |sd| {
+                            let under = self.def(sd, primed, &None, false);
+                            self.again(under, args, ctx)
+                        }),
+                    },
+                    Res::Def(d) => {
+                        let under = self.def(d, primed, &base_of(ctx), false);
+                        self.again(under, args, ctx)
+                    }
+                    Res::Local => self.local(n, *name, primed, ctx),
+                    Res::None => false,
+                }) && args.iter().all(|a| self.expr(a, primed, ctx))
+            }
+            _ => {
+                let mut ok = true;
+                crate::modules::for_children(n, &mut |c| ok = ok && self.expr(c, primed, ctx));
+                ok
+            }
+        }
+    }
+    /// The arguments of a definition that reads some of its parameters under a prime (`under`, from
+    /// `def`): those are read in the second state.
+    fn again(&mut self, under: Option<Vec<bool>>, args: &'static [Node], ctx: &C) -> bool {
+        match under {
+            None => false,
+            Some(u) if !u.contains(&true) => true,
+            // (an operator given without its arguments is applied where they cannot be seen)
+            Some(u) => u.len() == args.len() && u.iter().zip(args).all(|(u, a)| !*u || self.expr(a, true, ctx)),
+        }
+    }
+    fn bind(&mut self, bs: &[&'static Bound], body: N, primed: bool, ctx: &C) -> bool {
+        let n = self.bound.len();
+        let mut ok = bs.iter().all(|b| b.set.as_ref().map_or(true, |s| self.expr(s, primed, ctx)));
+        for b in bs {
+            self.bound.extend(b.names.iter().flatten().chain(b.tuple.iter().flatten()));
+        }
+        ok = ok && self.expr(body, primed, ctx);
+        self.bound.truncate(n);
+        ok
+    }
+    /// A name that is no definition or declaration of a module.
+    fn local(&mut self, n: N, name: Name, primed: bool, ctx: &C) -> bool {
+        if self.bound.contains(&name) {
+            return true;
+        }
+        // (as `Evaluator::lookup`)
+        let mut head: Option<&Rc<crate::eval::Ctx>> = None;
+        let mut c = ctx.as_ref();
+        while let Some(x) = c {
+            if x.let_head {
+                head = Some(x);
+            }
+            if x.name == name {
+                return match &x.val {
+                    Bind::Val(v) => self.value(v, primed),
+                    Bind::LetLazy { body, .. } => self.once(Rc::as_ptr(x) as usize, primed, 0) || self.scope(body, primed, &head.cloned(), &[]).is_some(),
+                    Bind::LetOp(d) => self.once(Rc::as_ptr(x) as usize, primed, 0) || self.scope(&d.body, primed, &head.cloned(), &[]).is_some(),
+                    Bind::LetInst(_) => false,
+                };
+            }
+            c = x.next.as_ref();
+        }
+        // A name of the text looked at: a parameter, or a LET definition. It stands for an expression
+        // that was looked at where it is written, in the state that text is in. A prime since then moves
+        // it to the second state: the expression of a LET definition without parameters is at hand to
+        // look at again, another is not.
+        match n.ld.get() {
+            _ if primed == self.entry => true,
+            Some(LocalDef::Let(d)) => self.once(d as *const DefNode as usize, true, at(ctx)) || self.expr(&d.body, true, ctx),
+            // a parameter of the definition being looked at: noted, for where the definition is used
+            _ => match self.params.0.iter().position(|p| p.name == name) {
+                Some(i) if self.params.0[i].arity == 0 => {
+                    self.params.1[i] = true;
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+    /// What a name of a context stands for.
+    fn value(&mut self, v: &Value, primed: bool) -> bool {
+        match v {
+            Value::Thunk(lz) => self.once(Rc::as_ptr(lz) as usize, primed, 0) || self.scope(lz.e, primed, &lz.ctx, &[]).is_some(),
+            Value::Closure(c) => self.once(Rc::as_ptr(c) as usize, primed, 0) || self.scope(c.body, primed, &c.ctx, &[]).is_some(),
+            // (its arguments are not at hand here)
+            Value::DefRef(d) => self.def(d.def, primed, &d.base, false).is_some_and(|u| !u.contains(&true)),
+            Value::LazyFcn(_) => false,
+            _ => true,
+        }
+    }
+    /// True when this was looked at before (or is being looked at).
+    fn once(&mut self, what: usize, primed: bool, ctx: usize) -> bool {
+        !self.seen.insert((what, primed, ctx))
+    }
+    /// An expression of another scope: the bound variables around the name that led here are not its.
+    /// `params`: the parameters of the definition it is the body of. Gives which of them it reads
+    /// under a prime, or None when what it reads cannot be told.
+    fn scope(&mut self, n: N, primed: bool, ctx: &C, params: &'static [Param]) -> Option<Vec<bool>> {
+        let bound = std::mem::take(&mut self.bound);
+        let entry = std::mem::replace(&mut self.entry, primed);
+        let outer = std::mem::replace(&mut self.params, (params, vec![false; params.len()]));
+        let ok = self.expr(n, primed, ctx);
+        (self.bound, self.entry) = (bound, entry);
+        let under = std::mem::replace(&mut self.params, outer).1;
+        ok.then_some(under)
+    }
+    /// A definition, reached with or without a prime: which of its parameters it reads under a prime
+    /// (see `under`), or None when what it reads cannot be told. `via`: it is the original of an
+    /// instance (as `Evaluator::expand_def`).
+    fn def(&mut self, d: &'static Def, primed: bool, base: &C, via: bool) -> Option<Vec<bool>> {
+        let d = match d.over.get() {
+            Some(o) if !(via && o.builtin.get().is_none()) => o,
+            _ => d,
+        };
+        if d.builtin.get().is_some() {
+            return crate::compile::builtin_same_again(d).then(Vec::new);
+        }
+        if let Some(inst) = &d.inst {
+            if inst.nparams > 0 {
+                return None;
+            }
+            let env = self.ev.build_env(d, &[], base);
+            self.keep.push(env.clone());
+            return self.def(inst.orig, primed, &env, true);
+        }
+        let body = d.body.get()?;
+        let me = d as *const Def as usize;
+        if primed || d.params.is_empty() {
+            // (all of it is in the state its arguments were looked at in)
+            return (self.once(me, primed, at(base)) || self.scope(body, primed, base, &[]).is_some()).then(Vec::new);
+        }
+        match self.under.get(&(me, at(base))) {
+            Some(Some(u)) => return Some(u.clone()),
+            // (a recursive definition, met again inside itself: any of its arguments may be)
+            Some(None) => return Some(vec![true; d.params.len()]),
+            None => {}
+        }
+        self.under.insert((me, at(base)), None);
+        let under = self.scope(body, false, base, &d.params)?;
+        self.under.insert((me, at(base)), Some(under.clone()));
+        Some(under)
+    }
+}

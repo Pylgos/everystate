@@ -42,6 +42,16 @@ impl StateData {
     pub fn id(&self) -> u64 {
         self.id.get()
     }
+    /// `refill` with the values of `row`, in the vector the state already has. Under the same condition.
+    pub fn refill_from(&self, row: &[Value]) {
+        // SAFETY: single-threaded; the vector is taken out, so nothing is borrowed while its old values
+        // are dropped and the new ones cloned.
+        let mut v = std::mem::take(unsafe { &mut *self.vals.get() });
+        v.clear();
+        v.extend_from_slice(row);
+        unsafe { *self.vals.get() = v };
+        self.id.set(next_state_id());
+    }
     /// Makes this another state: the values `fill` puts in (all of them), under a new number. Only for a
     /// state nothing else holds on to but the evaluator (whose state it may be).
     pub fn refill(&self, fill: impl FnOnce(&mut Vec<Value>)) {
@@ -948,7 +958,7 @@ impl Evaluator {
         }
     }
 
-    fn build_env(&self, def: &'static Def, thunks: &[Value], caller_base: &C) -> C {
+    pub(crate) fn build_env(&self, def: &'static Def, thunks: &[Value], caller_base: &C) -> C {
         let inst = def.inst.as_ref().unwrap();
         if inst.nparams == 0 && caller_base.is_none() {
             if let Some(c) = inst.env_cache.borrow().as_ref() {
@@ -2197,6 +2207,14 @@ impl Evaluator {
         val_eq(&r?, v0)
     }
 
+    /// `[A]_v` (`a`: the two) on the step the evaluator is at: whether `A` is true, and the value of the
+    /// whole.
+    pub(crate) fn box_act(&self, a: &'static [Node], ctx: &C) -> R<(bool, bool)> {
+        if self.eval_bool(&a[0], ctx)? {
+            return Ok((true, true));
+        }
+        Ok((false, self.unchanged_val(&a[1], ctx)?))
+    }
     fn unchanged_val(&self, e: N, ctx: &C) -> R<bool> {
         let v0 = self.eval(e, ctx)?;
         if self.nxt.borrow().is_none() {
