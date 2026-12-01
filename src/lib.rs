@@ -1,5 +1,8 @@
 //! everystate: a TLA+ model checker (TLC-compatible). The core is free of direct file-system, clock
 //! and process access (see `host`), so it also builds for WebAssembly.
+//!
+//! One check per process: a check frees neither what it parsed nor the string table, whose order the
+//! next check in the same process would inherit (ARCHITECTURE.md, "One check per process").
 pub mod ast;
 pub mod bundled;
 pub mod cfg;

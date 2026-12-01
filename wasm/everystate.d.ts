@@ -71,7 +71,7 @@ export class TlaError extends Error { kind: string }
 export function init(source?: WebAssembly.Module | BufferSource | Response | Promise<Response>): Promise<WebAssembly.Module>;
 export function check(input: CheckInput): { result: CheckResult; model: { vars: { name: string }[] } };
 export function fmt(value: unknown): string;
-/** Under Node: runs `check` in a worker thread with a `stackSizeMb` call stack (default 256). */
+/** Under Node: runs `check` in a worker thread with a `stackSizeMb` call stack (default 256), on the module given to `init` if one was. */
 export function checkAsync(input: CheckInput, options?: { stackSizeMb?: number }): Promise<{ result: CheckResult; model: { vars: { name: string }[] } }>;
 
 /** One recorded step of the real system. Other keys (timestamps, messages) are ignored. */
