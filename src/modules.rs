@@ -526,6 +526,19 @@ impl Loader {
                     }
                     let (sym, rest, given) = match found {
                         (Some(s), rest, given) => (s, rest, given),
+                        // (a prefix minus without Integers: SANY reports the symbol, then its use)
+                        _ if name_str(*nm).as_ref() == "-." && args.len() == 1 => {
+                            let at = |c: u32| format!("line {}, col {} to line {}, col {} of module {}", l[0], l[1], if c == l[1] { l[0] } else { l[2] }, c, me);
+                            return sem_err(
+                                format!(
+                                    "Semantic errors:\n\n*** Errors: 2\n\n{}\n\nCould not find declaration or definition of symbol '-.'.\n\n\n{}\n\nCouldn't resolve prefix operator symbol `-.'.\n\n",
+                                    at(l[1]),
+                                    at(l[3])
+                                ),
+                                Some(l),
+                                me,
+                            );
+                        }
                         _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(l), me),
                     };
                     let (want, base) = match sym {
@@ -541,8 +554,10 @@ impl Loader {
                     // arity check (a bare operator name is fine where an operator argument is expected)
                     let exact = !(args.is_empty() && n.op_arg.get());
                     if given != want && exact {
+                        // (SANY points at the arguments, when there are some)
+                        let from = if !args.is_empty() && sel.is_none() { l[1] + name_str(*nm).chars().count() as u32 } else { l[1] };
                         return sem_err(
-                            format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], l[1], l[2], l[3], me, nm, want),
+                            format!("line {}, col {} to line {}, col {} of module {}\n\nThe operator {} requires {} arguments.", l[0], from, l[2], l[3], me, nm, want),
                             Some(l),
                             me,
                         );
