@@ -527,6 +527,14 @@ pub(crate) fn same_again(n: N) -> bool {
     r
 }
 
+/// `same_again` of a builtin operator.
+pub(crate) fn builtin_same_again(d: &'static Def) -> bool {
+    AGAIN.with(|a| a.set(true));
+    let r = pure_builtin(d) || matches!(d.builtin.get().map(|b| &b.f), Some(BFn::Const(_) | BFn::Table(..)));
+    AGAIN.with(|a| a.set(false));
+    r
+}
+
 /// May evaluating `n` reach an operator with an effect? (Conservative: anything not understood counts.)
 fn impure(n: N, seen: &mut HashSet<usize>) -> bool {
     let r = impure0(n, seen);

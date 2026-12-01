@@ -25,6 +25,7 @@ pub mod pprint;
 pub mod simulate;
 pub mod stdlib;
 pub mod stepcache;
+mod stepmemo;
 pub mod store;
 pub mod tshash;
 pub mod value;

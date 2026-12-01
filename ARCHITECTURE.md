@@ -68,6 +68,7 @@ the evaluator; `eval::check_stack` turns exhaustion into TLC's stack overflow me
 | `src/eval.rs` | The tree-walking evaluator and enumerator: `eval`, `enumerate`, ENABLED, lazy values. The reference semantics. |
 | `src/compile.rs` | Actions and invariants compiled to closures; the step cache's recording and its on/off policy. |
 | `src/stepcache.rs` | The step cache: its set-associative table of templates and leaves keyed on value ids, the entry format (successors as ids, or as changes with their words), and the memos of changes applied (`Applied`, `Words`, `Located`). |
+| `src/stepmemo.rs` | Action properties in a search on ids: which variables a property reads (`Reads`) and the memo of the value combinations it was found to hold for (`StepMemo`). See "The flat path". |
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
 | `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, graphs, ...), in Rust. Host access goes through `ev.host`. |
 | `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces. |
@@ -251,8 +252,8 @@ cache off, `=always` gives it to every unit regardless of the measurement (for t
 build has no clock, so the cache is off there.
 
 **4. The flat path (`checker.rs`, `flat`).** How the search loop consumes successors. When nothing but
-the fingerprint set looks at a generated state (no CONSTRAINT, ACTION_CONSTRAINT, VIEW, SYMMETRY, action
-property, recorded graph), `successors_flat` writes the variables of all successors of a state into one
+the fingerprint set looks at a generated state (no CONSTRAINT, ACTION_CONSTRAINT, VIEW, SYMMETRY,
+recorded graph), `successors_flat` writes the variables of all successors of a state into one
 reusable buffer, the loop computes each fingerprint incrementally from the parent's, probes the set, and
 allocates a state only if it is new. Otherwise `successors` allocates a state per successor first, because
 the constraints, the view or the graph need it. Both go through `successors_with`, which is the single
@@ -267,9 +268,26 @@ is fingerprinted from its changes and probed in the set first; only a new state,
 the actor-style models, has its row built (`Recipe`, `Plans::build_recipe`). A state is rebuilt as
 values only to be expanded on values or to have its invariants checked.
 
+An action property `[][A]_v` looks at every step, also one to a state seen before, so with one the
+search drops no successor early and builds every row. Evaluating the property on each step would
+cost more than finding the step did; most properties read few variables, though, and see the same
+values again and again. `stepmemo.rs` tells from the text which variables `A` reads in each state of
+a step and which `v` reads (`Reads`: it follows definitions, the substitutions of an instance and
+what the names of the property's context stand for, and gives up on ENABLED, a parameter under a
+prime, or an operator that does not give the same every time), and `StepMemo` keeps, by the ids of
+those values, the combinations for which `A` was found true, and those for which it was found false
+while `v` had a value. A step with a known combination is not evaluated (`Checker::step_holds_ids`);
+any other is, in the two parts of `[A]_v` and in TLC's order (`A` first, so an error in `A` is
+reported also on a step that leaves `v` alone). A step that does not satisfy the property is
+evaluated once more by the code that reports it. A memo that knows fewer than one step in eight is
+dropped and tried again later, at doubling intervals. A property without a memo is evaluated on
+every step, as on rows of values (`step_holds`). With debug assertions every known step is evaluated
+too, and must hold.
+
 **5. Parallel search (`par.rs`).** Each worker thread builds its own model and evaluator. A level of the
 search is cut into chunks; workers expand states exactly as the sequential loop does (`expand` mirrors the
-loop body of `Checker::search`, flat and not; `expand_ids` the search on ids), against a fingerprint set
+loop body of `Checker::search`, flat and not; `expand_ids` the search on ids, each worker with its own
+`StepMemo`), against a fingerprint set
 they only read, and report candidates. Anything that is not the plain path (a violation, an error, a
 deadlock, an operator whose effect depends on exploration order) is not handled by workers: the state is
 handed back and the sequential loop re-expands it. Workers start when the search does, load the
