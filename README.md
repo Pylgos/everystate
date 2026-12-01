@@ -253,6 +253,16 @@ unlogged steps, `-stutter` snapshots, `-behavior` prints a full matching behavio
 structured output. From JavaScript: `conform({ root, modules, config, trace })`. Details are in
 the [skill](skills/formal-verification/SKILL.md).
 
+A run the spec allows is also held to what the configuration checks on states and steps: its
+`INVARIANT`s on every state matched to a line (exit status 12), and of its `PROPERTY` entries the
+action properties `[][A]_v` on every step, unlogged ones included, and the predicates on the
+initial state (exit status 13). A trace that leaves variables or steps out can match several
+behaviours of the spec. A violation is then reported only when the trace leaves no doubt: every
+spec state consistent with a line violates the invariant, every behaviour that matches the trace
+violates a property. When only some do, the run conforms and a note says which check could not
+be decided. Temporal formulas (liveness, fairness) are not checked, because a recorded run is
+finite; a pass names them in a note.
+
 ## Agent skill
 
 [`skills/formal-verification`](skills/formal-verification/SKILL.md) teaches a coding agent to

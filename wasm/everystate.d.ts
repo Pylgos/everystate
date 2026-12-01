@@ -104,13 +104,15 @@ export interface ConformInput {
 }
 export interface ConformResult {
   /** `conforms`; `mismatch`: an observation the spec does not allow; `invariant`: the recorded behaviour
-   *  is allowed by the spec but violates an invariant of the configuration; `limit`: no verdict;
-   *  `trace-error`: the trace is malformed. */
-  status: 'conforms' | 'mismatch' | 'invariant' | 'limit' | 'trace-error' | 'assumption' | 'error';
+   *  is allowed by the spec but violates an invariant of the configuration; `property`: the same for a
+   *  PROPERTY that is an action property `[][A]_v` or a predicate on the initial state; `limit`: no
+   *  verdict; `trace-error`: the trace is malformed. */
+  status: 'conforms' | 'mismatch' | 'invariant' | 'property' | 'limit' | 'trace-error' | 'assumption' | 'error';
   message?: string;
-  /** invariant: its name */
+  /** invariant, property: its name */
   name?: string;
-  /** Trace line (for an array of objects: 1-based element position) of the failing observation. */
+  /** Trace line (for an array of objects: 1-based element position) of the failing observation; property:
+   *  of the violating step, or of the next observation when that step or the initial state is unlogged. */
   line?: number;
   observations: number;
   /** Trace entries without `action` and `state`. */
@@ -129,6 +131,8 @@ export interface ConformResult {
   enabled?: { action: string; produces: Record<string, unknown>; matchesState: boolean }[];
   enabledMore?: number;
   hints?: string[];
+  /** What the verdict leaves open: a violation in only some of the behaviours that match the trace,
+   *  the temporal formulas of the configuration (not checked). */
   notes?: string[];
   vars?: string[];
   /** One behaviour of the spec that matches the trace; values are TLA+ text. */

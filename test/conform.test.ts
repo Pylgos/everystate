@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { conform, TlaError } from '../wasm/everystate.mjs';
+import type { ConformResult } from '../wasm/everystate.mjs';
 
 const here = import.meta.dirname;
 const bin = path.resolve(here, '../target/release/everystate');
@@ -221,6 +222,142 @@ test('invariants of the configuration are checked on the matched states', () => 
   assert.match(some.notes!.join('\n'), /Invariant YSmall is violated in 1 of the 3 spec states consistent with the trace at line 3/);
 });
 
+// ---- PROPERTY entries of the configuration (through the binary) ----
+
+test('PROPERTY: an action property is checked on the steps of the recorded behaviour (issue 82)', () => {
+  // TLC finds CompletedIsFinal violated in this model (exit 13), by the behaviour the trace records
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conform-'));
+  fs.writeFileSync(
+    path.join(dir, 'Final.tla'),
+    `---- MODULE Final ----
+VARIABLE s
+Init == s = "processing"
+Next == \\/ s = "processing" /\\ s' = "completed"
+        \\/ s = "completed"  /\\ s' = "failed"
+Spec == Init /\\ [][Next]_s
+CompletedIsFinal == [][s = "completed" => s' = "completed"]_s
+====
+`,
+  );
+  fs.writeFileSync(path.join(dir, 'Final.cfg'), 'SPECIFICATION Spec\nPROPERTY CompletedIsFinal\nCHECK_DEADLOCK FALSE\n');
+  fs.writeFileSync(path.join(dir, 'run.jsonl'), '{"state": {"s": "processing"}}\n{"state": {"s": "completed"}}\n{"state": {"s": "failed"}}\n');
+  fs.writeFileSync(path.join(dir, 'ok.jsonl'), '{"state": {"s": "processing"}}\n{"state": {"s": "completed"}}\n');
+  const bad = cli(['conform', '-trace', 'run.jsonl', 'Final.tla'], dir);
+  assert.equal(bad.code, 13);
+  assert.match(bad.out, /^Error: Action property CompletedIsFinal is violated by the recorded behaviour at line 3\.\n/);
+  assert.match(bad.out, /\nThe behaviour up to this point is:\nState 1: <Initial predicate>\ns = "processing"\n\nState 2: <Next line 4, col 12 to line 4, col 47 of module Final>\ns = "completed"\n\nState 3: <Next line 5, col 12 to line 5, col 44 of module Final>\ns = "failed"\n/);
+  const json = cli(['conform', '-json', '-trace', 'run.jsonl', 'Final.tla'], dir);
+  const r = JSON.parse(json.out);
+  assert.deepEqual([json.code, r.status, r.name, r.line, r.matched, r.behavior.length], [13, 'property', 'CompletedIsFinal', 3, 3, 3]);
+  const ok = cli(['conform', '-trace', 'ok.jsonl', 'Final.tla'], dir);
+  assert.deepEqual([ok.code, ok.out], [0, 'Trace conforms: 2 observations matched; the recorded run is a behaviour of Final.\n']);
+  fs.rmSync(dir, { recursive: true });
+});
+
+// What TLC says of the properties: StartsLow is violated by the initial state, NoY, YLate, XAfterY and
+// XSmall are violated action properties (exit 13 each), evaluating Broken fails. The verdicts on the
+// traces below are those of TLC on a trace specification of Steps: an index into the trace as a variable,
+// and the violating steps and initial states cut out to ask for a behaviour without a violation.
+const STEPS = `---- MODULE Steps ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\\ y \\in {0, 1}
+IncX == x < 3 /\\ x' = x + 1 /\\ y' = y
+IncY == y < 3 /\\ y' = y + 1 /\\ x' = x
+Next == IncX \\/ IncY
+Spec == Init /\\ [][Next]_<<x, y>>
+StartsLow == y = 0
+NoY == [][y' = y]_<<x, y>>
+YLate == [][y' > y => y > 0]_<<x, y>>
+XAfterY == [][x' > x => y > 0]_<<x, y>>
+XSmall == [][x' < 2]_x
+Live == <>(x = 3)
+Mixed == StartsLow /\\ NoY /\\ <>(x = 3)
+Broken == [][x' = x + "a"]_x
+YSmall == y < 2
+====
+`;
+/** The binary on Steps with these configuration entries: exit status, text report and the -json result. */
+function steps(entries: string, trace: object[], args: string[] = []) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conform-'));
+  fs.writeFileSync(path.join(dir, 'Steps.tla'), STEPS);
+  fs.writeFileSync(path.join(dir, 'Steps.cfg'), `SPECIFICATION Spec\n${entries}\n`);
+  fs.writeFileSync(path.join(dir, 't.jsonl'), trace.map(o => JSON.stringify(o)).join('\n') + '\n');
+  const text = cli(['conform', ...args, '-trace', 't.jsonl', 'Steps.tla'], dir);
+  const json = cli(['conform', '-json', ...args, '-trace', 't.jsonl', 'Steps.tla'], dir);
+  fs.rmSync(dir, { recursive: true });
+  assert.equal(json.code, text.code);
+  return { code: json.code, text: text.out, ...(JSON.parse(json.out) as ConformResult) };
+}
+const origin = { state: { x: 0, y: 0 } };
+
+test('PROPERTY: unlogged steps and the initial state are held to it too', () => {
+  // x goes from 0 to 3, and the step to 2 is not in the log
+  const r = steps('PROPERTY XSmall', [origin, { state: { x: 3, y: 0 } }], ['-hidden', '2']);
+  assert.deepEqual([r.code, r.status, r.name, r.line], [13, 'property', 'XSmall', 2]);
+  assert.equal(r.message, 'Action property XSmall is violated by the recorded behaviour, in an unlogged step before line 2.');
+  assert.deepEqual(r.behavior!.map(s => [s.line, s.state.x]), [[1, '0'], [null, '1'], [null, '2']]);
+  assert.equal(steps('PROPERTY XSmall', [origin, { state: { x: 3, y: 0 } }], ['-hidden', '1']).code, 20);
+  // a state predicate as PROPERTY speaks of the initial state
+  const init = steps('PROPERTY StartsLow', [{ state: { x: 0, y: 1 } }, { state: { x: 1 } }]);
+  assert.deepEqual([init.code, init.status, init.name, init.line, init.matched], [13, 'property', 'StartsLow', 1, 1]);
+  assert.equal(init.text.split('\n')[0], 'Error: Property StartsLow is violated by the initial state of the recorded behaviour.');
+  assert.deepEqual(init.behavior!.map(s => s.state), [{ x: '0', y: '1' }]);
+  assert.equal(steps('PROPERTY StartsLow', [origin, { state: { x: 1 } }]).text, 'Trace conforms: 2 observations matched; the recorded run is a behaviour of Steps.\n');
+  // also when the initial state is not in the log
+  const unlogged = steps('PROPERTY StartsLow', [{ state: { x: 1, y: 1 } }], ['-hidden', '1']);
+  assert.deepEqual([unlogged.code, unlogged.name, unlogged.behavior!.map(s => s.line)], [13, 'StartsLow', [null]]);
+  // a step that violates an invariant too: the invariant is reported, as before
+  const both = steps('INVARIANT YSmall\nPROPERTY NoY', [{ state: { x: 0, y: 1 } }, { state: { x: 0, y: 2 } }]);
+  assert.deepEqual([both.code, both.status, both.name, both.line], [12, 'invariant', 'YSmall', 2]);
+  // a property that cannot be evaluated
+  const broken = steps('PROPERTY Broken', [origin, { state: { x: 1 } }]);
+  assert.deepEqual([broken.code, broken.status], [255, 'error']);
+  assert.match(broken.message!, /^Evaluating action property Broken failed\.\n/);
+});
+
+test('PROPERTY: when several behaviours match the trace, a violation is a verdict only if each has one', () => {
+  // after one step the spec is in (1,0), or in (0,1), which NoY forbids
+  const some = steps('PROPERTY NoY', [origin, { state: {} }]);
+  assert.deepEqual([some.code, some.status, some.candidates], [0, 'conforms', 2]);
+  assert.deepEqual(some.notes, ['Action property NoY is violated on the way to 1 of the 2 spec states consistent with the trace at line 2. The trace does not say which state the system was in; model-check the spec.']);
+  // both ways to (1,1) change y
+  const all = steps('PROPERTY NoY', [origin, { state: {} }, { state: { x: 1, y: 1 } }]);
+  assert.deepEqual([all.code, all.name, all.line, all.notes], [13, 'NoY', 3, undefined]);
+  // the violation is at line 2, and only line 3 says that the system took that step
+  const later = steps('PROPERTY YLate', [origin, { state: {} }, { state: { x: 0 } }]);
+  assert.deepEqual([later.code, later.name, later.line, later.matched, later.notes], [13, 'YLate', 2, 3, undefined]);
+  assert.deepEqual(later.behavior!.map(s => [s.line, s.action, s.state.y]), [[1, null, '0'], [2, 'IncY', '1']]);
+  // (1,1) is found by IncX then IncY first, which violates XAfterY, then by IncY then IncX, which does not
+  const clean = steps('PROPERTY XAfterY', [origin, { state: { x: 1, y: 1 } }], ['-hidden', '1', '-behavior']);
+  assert.deepEqual([clean.code, clean.candidates, clean.notes], [0, 1, undefined]);
+  assert.deepEqual(clean.behavior!.map(s => s.action), [null, 'IncY', 'IncX']);
+  // the same for a state on the way: (2,1) is reached through (1,1)
+  assert.equal(steps('PROPERTY XAfterY', [origin, { state: { x: 2, y: 1 } }], ['-hidden', '2']).code, 0);
+  // two initial states match, one violates StartsLow
+  const init = steps('PROPERTY StartsLow', [{ state: { x: 0 } }, { state: { x: 1 } }]);
+  assert.deepEqual([init.code, init.candidates], [0, 2]);
+  assert.deepEqual(init.notes, ['Property StartsLow is violated by the initial state on the way to 1 of the 2 spec states consistent with the trace at line 1. The trace does not say which state the system was in; model-check the spec.']);
+  // a snapshot of an unchanged state is no step
+  assert.equal(steps('PROPERTY NoY', [origin, origin, { state: { x: 1, y: 0 } }], ['-stutter']).code, 0);
+});
+
+test('PROPERTY: temporal formulas are not checked, and a pass says so', () => {
+  const note = (names: string) => `Temporal formulas of PROPERTY (liveness, fairness) are not checked: ${names}. A recorded run is finite; model-check the spec for them.`;
+  const trace = [origin, { state: { x: 1, y: 0 } }];
+  const r = steps('PROPERTY Live', trace);
+  assert.deepEqual([r.code, r.notes], [0, [note('Live')]]);
+  assert.equal(r.text, `Trace conforms: 2 observations matched; the recorded run is a behaviour of Steps.\nNote: ${note('Live')}\n`);
+  // a PROPERTY in parts: its initial predicate and its action property are checked, the rest is named
+  assert.deepEqual(steps('PROPERTIES Mixed Live', trace).notes, [note('Mixed, Live')]);
+  const step = steps('PROPERTY Mixed', [...trace, { state: { x: 1, y: 1 } }]);
+  assert.deepEqual([step.code, step.name, step.line, step.notes], [13, 'NoY', 3, undefined]);
+  assert.deepEqual([steps('PROPERTY Mixed', [{ state: { x: 0, y: 1 } }, { state: { x: 1 } }]).name], ['StartsLow']);
+  // only a pass can be read as covering them
+  const miss = steps('PROPERTY Live', [origin, { state: { x: 2 } }]);
+  assert.deepEqual([miss.code, miss.notes], [20, undefined]);
+});
+
 // ---- action parameters ----
 
 const PROCS = `---- MODULE Procs ----
@@ -308,7 +445,12 @@ test('diagnostics: the skill example reports the double charge at line 5', () =>
 test('command line: exit codes, text report, -json, -behavior', () => {
   const ok = cli(['conform', '-trace', 'charge-ok.jsonl', 'Charge.tla'], exampleDir);
   assert.equal(ok.code, 0);
-  assert.equal(ok.out, 'Trace conforms: 6 observations matched; the recorded run is a behaviour of Charge.\n');
+  // (Charge.cfg has the liveness property EventuallyConfirmed)
+  assert.equal(
+    ok.out,
+    'Trace conforms: 6 observations matched; the recorded run is a behaviour of Charge.\n' +
+      'Note: Temporal formulas of PROPERTY (liveness, fairness) are not checked: EventuallyConfirmed. A recorded run is finite; model-check the spec for them.\n',
+  );
   const bad = cli(['conform', '-trace', 'charge-double.jsonl', 'Charge'], exampleDir);
   assert.equal(bad.code, 20);
   assert.match(bad.out, /^Error: Trace does not conform to Charge: line 5 \(observation 5 of 6\) cannot be matched\./);
@@ -340,6 +482,7 @@ test('command line: exit codes, text report, -json, -behavior', () => {
   const help = cli(['conform', '-help']);
   assert.equal(help.code, 0);
   assert.match(help.out, /Exit status: 0 the trace conforms, 20 it does not/);
+  assert.match(help.out, /12 the recorded behaviour violates an invariant of the\nconfiguration, 13 it violates a property of the configuration,/);
 });
 
 // ---- behaviours of the reachable state graph conform; impossible steps never do ----
