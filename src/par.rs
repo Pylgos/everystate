@@ -898,11 +898,22 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         }
         out.by_group[FpSet::segment(fp) % CLAIM_GROUPS].push((fp, out.ent.len() as u32));
         out.ent.push(Ent { fp, act: rows.meta.found[i].act, kind: CAND, len: (out.bytes.len() - mark) as u32 });
-        if !m.invariants.is_empty() {
+        // (an invariant known to hold in this state is not evaluated, and no values are built when all
+        // are: `Checker::invariants_known`; with debug assertions they are evaluated all the same)
+        if !m.invariants.is_empty() && (!ck.invariants_known(cur, row) || cfg!(debug_assertions)) {
             let t = StateData::new(row.iter().map(|&x| rows.value(x)).collect());
             for ii in 0..m.invariants.len() {
-                if !matches!(ck.eval_invariant(ii, &t), Ok(true)) {
+                let known = !ck.invariant_needed(ii);
+                if known && !cfg!(debug_assertions) {
+                    continue;
+                }
+                let holds = matches!(ck.eval_invariant(ii, &t), Ok(true));
+                assert!(!known || holds, "invariant {}: a state known to satisfy it does not", m.invariants[ii].name);
+                if !holds {
                     return Some(Event::Check);
+                }
+                if !known {
+                    ck.invariant_holds(ii, row);
                 }
             }
         }
