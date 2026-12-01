@@ -254,6 +254,27 @@ values that states share (the first two rows). Where the search on value ids alr
 small it saves little and costs more time, because with a store the search runs on values and
 without the step cache: several times more on the actor-style models of the previous section.
 
+## Action properties (2026-12-01)
+
+An action property is evaluated once for each combination of the values it reads instead of on every
+step, and the search stays on value ids (ARCHITECTURE.md, "The flat path"). Philosophers with six
+meals each (1,356,113 distinct states, 6,623,413 steps), wall seconds, mean of two runs on a quiet
+machine, 0.4.6 against the build with that change:
+
+| property | workers | 0.4.6 | now |
+|---|---:|---:|---:|
+| none | 1 | 7.3 | 7.4 |
+| `[][\A p \in DOMAIN meals : meals[p]' >= meals[p]]_vars` | 1 | 21.7 | 8.9 |
+| the same, written so that it cannot be remembered | 1 | 29.6 | 26.0 |
+| none | 4 | 3.5 | 3.6 |
+| `[][\A p \in DOMAIN meals : meals[p]' >= meals[p]]_vars` | 4 | 6.4 | 3.1 |
+| the same, written so that it cannot be remembered | 4 | 7.2 | 7.1 |
+
+The property reads one variable in each state of a step: 3,645 combinations in 6.6 million steps.
+The third and sixth rows put the comparison in an operator that primes its parameter
+(`Geq(v) == v' >= v`), which the analysis of what a property reads does not follow, so the property
+is evaluated on every step as before; what is left of the gain there is the search on ids.
+
 ## Machine and versions
 
 - Intel Xeon @ 2.10 GHz, 4 cores (1 thread per core), 15 GB RAM, Linux 6.18 (Firecracker VM), shared
