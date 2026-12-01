@@ -33,7 +33,7 @@ for (const f of fs.readdirSync(dir)) if (f.endsWith('.tla')) modules[f.slice(0, 
 const cfg = fs.readFileSync(config ?? path.join(dir, root + '.cfg'), 'utf8');
 if (conformMode) {
   if (!trace) { console.error('usage: node wasm/cli.mjs conform [-config FILE] -trace TRACE SPEC.tla'); process.exit(1); }
-  const codes = { conforms: 0, mismatch: 20, 'trace-error': 21, limit: 22, invariant: 12, assumption: 10 };
+  const codes = { conforms: 0, mismatch: 20, 'trace-error': 21, limit: 22, invariant: 12, property: 13, assumption: 10 };
   let result, code;
   try {
     result = fs.existsSync(trace)

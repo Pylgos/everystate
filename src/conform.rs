@@ -10,6 +10,14 @@
 //! An observation is `{"action": "Handle", "params": [..], "state": {"var": value, ..}}`; every key is
 //! optional and other keys (timestamps, messages) are ignored. JSON values are matched against the
 //! candidate state's actual TLA+ value (see `matches`), never converted on a guess.
+//!
+//! The run is also held to what the configuration checks on states and steps: its INVARIANTs on the
+//! states matched to an observation, and of its PROPERTY entries the initial predicates on the first
+//! state and the action properties `[][A]_v` on every step, unlogged ones included. A trace can match
+//! several behaviours of the spec, and it does not say which one the system took. So a violation is a
+//! verdict about the run only when no match is without one: every state consistent with a line
+//! violates an invariant, or every behaviour that matches the trace up to a line violates a property.
+//! When only some do, the trace conforms and a note says so. Temporal formulas are not checked.
 use crate::checker::{CheckOptions, Checker};
 use crate::cli::{action_label, basename, dirname, file_resolver, path_join, path_resolve, setup_error_json, state_text};
 use crate::eval::StateRef;
@@ -676,6 +684,17 @@ struct Node {
     action: i32,
     /// index of the observation this state was matched to (NONE: an unobserved state)
     obs: u32,
+    /// index into `Engine::bad` of the first property violated on the way here (NONE: none is)
+    bad: u32,
+}
+
+/// A PROPERTY of the configuration violated by a behaviour.
+struct Bad {
+    /// where the violation is complete: the initial state, or the state after the step
+    node: u32,
+    /// index into `model.implied_inits` (`init`) or `model.implied_actions`
+    prop: u32,
+    init: bool,
 }
 
 /// One state of a behaviour that matches the trace.
@@ -708,7 +727,7 @@ pub struct Enabled {
 }
 
 pub struct Report {
-    /// "conforms" | "mismatch" | "invariant" | "limit" | "trace-error" | "assumption" | "error"
+    /// "conforms" | "mismatch" | "invariant" | "property" | "limit" | "trace-error" | "assumption" | "error"
     pub status: &'static str,
     pub message: String,
     pub observations: usize,
@@ -728,7 +747,7 @@ pub struct Report {
     pub enabled_more: usize,
     pub hints: Vec<String>,
     pub notes: Vec<String>,
-    /// status "invariant": its name
+    /// status "invariant" or "property": its name
     pub name: Option<String>,
     pub line: Option<usize>,
     pub behavior: Option<Vec<BehaviorStep>>,
@@ -763,6 +782,8 @@ impl Report {
             "trace-error" => EXIT_TRACE_ERROR,
             "limit" => EXIT_LIMIT,
             "invariant" => 12,
+            // as the model checker: an action property or a property of the initial state
+            "property" => 13,
             "assumption" => 10,
             _ => 255,
         }
@@ -775,6 +796,10 @@ struct Engine<'a> {
     opts: ConformOptions,
     obs: Vec<Observation>,
     nodes: Vec<Node>,
+    /// the property violations found (`Node::bad`)
+    bad: Vec<Bad>,
+    /// Properties are evaluated and tell states apart. Off while `diagnose` only asks what is reachable.
+    judge: bool,
     /// states that matched an observation but were excluded by a CONSTRAINT, and the constraint
     cut: usize,
     cut_name: Option<String>,
@@ -846,31 +871,79 @@ impl<'a> Engine<'a> {
         Ok(None)
     }
 
+    /// The violation on the way to a node (NONE: none, or properties are not looked at).
+    fn bad_of(&self, node: u32) -> u32 {
+        if self.judge {
+            self.nodes[node as usize].bad
+        } else {
+            NONE
+        }
+    }
+
+    /// The first PROPERTY of the configuration that `s` violates as an initial state (`t` None), or that
+    /// the step from `s` to `t` violates.
+    fn violated(&self, s: &StateRef, t: Option<&StateRef>) -> R<Option<u32>> {
+        if !self.judge {
+            return Ok(None);
+        }
+        let props = if t.is_some() { &self.model.implied_actions } else { &self.model.implied_inits };
+        for (i, p) in props.iter().enumerate() {
+            match self.ck.eval_pred(p, s, t) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Some(i as u32)),
+                Err(e) => {
+                    let what = if t.is_some() { "action property" } else { "property" };
+                    return Err(Box::new(Fail::Check { status: "error", message: format!("Evaluating {} {} failed.\n{}", what, p.name, self.describe(&e)) }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `Node::bad` of the node about to be created: the violation on the way to its parent (`from`), or
+    /// the one it completes itself.
+    fn bad_at(&mut self, from: u32, prop: Option<u32>, init: bool) -> u32 {
+        match prop {
+            Some(prop) if from == NONE => {
+                self.bad.push(Bad { node: self.nodes.len() as u32, prop, init });
+                (self.bad.len() - 1) as u32
+            }
+            _ => from,
+        }
+    }
+
     /// The states matching observation `oi` that are reachable from `frontier`: by no step (`zero`), or by
     /// up to `steps` unobserved steps followed by one step of the observed action.
     fn advance(&mut self, frontier: &[u32], oi: usize, zero: Zero, steps: Option<u32>) -> R<Advance> {
         let n = self.nvars();
         let mask = self.action_mask(oi);
         let mut next: Vec<u32> = vec![];
-        let mut matched: HashSet<u64> = HashSet::new();
-        let mut visited: HashSet<u64> = HashSet::new();
+        // The states matched (with their place in `next`) and the states passed through. Each is kept
+        // once, with the flag "some way to it violates no property": a way without a violation takes
+        // the place of one with, so a state carries a violation only when every way to it has one.
+        let mut matched: HashMap<u64, (usize, bool)> = HashMap::new();
+        let mut visited: HashMap<u64, bool> = HashMap::new();
         let mut created = 0usize;
         for &f in frontier {
             let s = self.nodes[f as usize].state.clone();
             let h = state_hash(&s, n)?;
-            visited.insert(h);
+            let from = self.bad_of(f);
+            visited.insert(h, from == NONE);
             match zero {
                 Zero::No => {}
                 Zero::Tag => {
-                    if self.obs_match(oi, &s) && matched.insert(h) {
+                    if self.obs_match(oi, &s) && !matched.contains_key(&h) {
+                        matched.insert(h, (next.len(), from == NONE));
                         self.nodes[f as usize].obs = oi as u32;
                         next.push(f);
                     }
                 }
                 Zero::Stutter => {
-                    if self.obs_match(oi, &s) && matched.insert(h) {
+                    // (a stuttering step satisfies every [A]_v)
+                    if self.obs_match(oi, &s) && !matched.contains_key(&h) {
+                        matched.insert(h, (next.len(), from == NONE));
                         next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32 });
+                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
                     }
                 }
             }
@@ -886,33 +959,46 @@ impl<'a> Engine<'a> {
             let mut new_level: Vec<u32> = vec![];
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
+                let from = self.bad_of(f);
                 succs.clear();
                 acts.clear();
                 self.ck.successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let h = state_hash(t, n)?;
-                    let want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && !matched.contains(&h) && self.obs_match(oi, t);
-                    let want_hidden = depth < hidden && !visited.contains(&h);
+                    // (a state kept with a violation on the way to it is still wanted without one)
+                    let (was_matched, was_visited) = (matched.get(&h).copied(), visited.get(&h).copied());
+                    let mut want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && !matches!(was_matched, Some((_, true))) && self.obs_match(oi, t);
+                    let mut want_hidden = depth < hidden && was_visited != Some(true);
                     if !want_match && !want_hidden {
                         continue;
                     }
                     if let Some(c) = self.constraint_violated(Some(&s), t)? {
-                        if want_match {
+                        if want_match && was_matched.is_none() {
                             self.cut += 1;
                             self.cut_name = Some(c);
                         }
                         continue;
                     }
+                    let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
+                    let clean = from == NONE && prop.is_none();
+                    want_match &= was_matched.is_none() || clean;
+                    want_hidden &= was_visited.is_none() || clean;
                     if want_match {
-                        matched.insert(h);
-                        next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32 });
+                        let id = self.nodes.len() as u32;
+                        match was_matched {
+                            Some((at, _)) => next[at] = id,
+                            None => next.push(id),
+                        }
+                        matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
+                        let bad = self.bad_at(from, prop, false);
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
                         created += 1;
                     }
                     if want_hidden {
-                        visited.insert(h);
+                        visited.insert(h, clean);
                         new_level.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE });
+                        let bad = self.bad_at(from, prop, false);
+                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
                         created += 1;
                     }
                     if created > self.opts.limit {
@@ -943,6 +1029,33 @@ impl<'a> Engine<'a> {
         }
         out.reverse();
         out
+    }
+
+    /// The candidate to show a behaviour for: the first that is reached without violating a property.
+    fn witness(&self, frontier: &[u32]) -> u32 {
+        frontier.iter().copied().find(|&f| self.nodes[f as usize].bad == NONE).unwrap_or(frontier[0])
+    }
+
+    /// Where the behaviour to `node` has the state `at`: the trace line that state was matched to, or
+    /// (false) the next line matched after it.
+    fn line_at(&self, node: u32, at: u32) -> (usize, bool) {
+        let mut i = node;
+        let mut line = 0;
+        loop {
+            let nd = &self.nodes[i as usize];
+            if nd.obs != NONE {
+                line = self.obs[nd.obs as usize].line;
+            }
+            if i == at || nd.parent == NONE {
+                return (line, nd.obs != NONE);
+            }
+            i = nd.parent;
+        }
+    }
+
+    fn prop_name(&self, b: &Bad) -> &'a str {
+        let props = if b.init { &self.model.implied_inits } else { &self.model.implied_actions };
+        &props[b.prop as usize].name
     }
 
     fn label(&self, ai: usize) -> String {
@@ -1094,6 +1207,7 @@ impl<'a> Engine<'a> {
         let (cut, cut_name) = (self.cut, self.cut_name.clone());
         let saved_limit = self.opts.limit;
         self.opts.limit = saved_limit.min(20_000);
+        self.judge = false;
         for extra in 1..=3u32 {
             let h = self.opts.hidden + extra;
             let steps = if first_state { Some(h - 1) } else { Some(h) };
@@ -1109,6 +1223,7 @@ impl<'a> Engine<'a> {
                 break;
             }
         }
+        self.judge = true;
         self.opts.limit = saved_limit;
         self.cut = cut;
         self.cut_name = cut_name;
@@ -1143,7 +1258,7 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
         return r;
     }
     let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
-    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], cut: 0, cut_name: None };
+    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], bad: vec![], judge: true, cut: 0, cut_name: None };
     let total = eng.obs.len();
     let mut rep = match run(&mut eng) {
         Ok(r) => r,
@@ -1166,7 +1281,9 @@ fn run(eng: &mut Engine) -> R<Report> {
     for s in eng.ck.enumerate_init()? {
         if seen.insert(state_hash(&s, n)?) && eng.constraint_violated(None, &s)?.is_none() {
             frontier.push(eng.nodes.len() as u32);
-            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE });
+            let prop = eng.violated(&s, None)?;
+            let bad = eng.bad_at(NONE, prop, true);
+            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad });
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
                 r.hints.push("Raise the limit with -limit N.".into());
@@ -1176,6 +1293,8 @@ fn run(eng: &mut Engine) -> R<Report> {
     }
     let mut last: Option<(usize, usize, usize)> = None;
     let mut inv_noted: HashMap<String, ()> = HashMap::new();
+    let mut prop_noted: HashSet<String> = HashSet::new();
+    let mut prop_notes: Vec<usize> = vec![];
     let mut notes: Vec<String> = vec![];
     for oi in 0..eng.obs.len() {
         let (index, line) = (eng.obs[oi].index, eng.obs[oi].line);
@@ -1210,7 +1329,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             eng.diagnose(&frontier, oi, &mut r)?;
             r.notes = notes;
             if eng.opts.behavior && last.is_some() {
-                r.behavior = Some(eng.behavior_to(frontier[0]));
+                r.behavior = Some(eng.behavior_to(eng.witness(&frontier)));
             }
             return Ok(r);
         }
@@ -1255,6 +1374,52 @@ fn run(eng: &mut Engine) -> R<Report> {
                 }
             }
         }
+        // properties of the configuration on the behaviours that lead to the matched states
+        let with: Vec<u32> = adv.next.iter().map(|&id| eng.nodes[id as usize].bad).filter(|&b| b != NONE).collect();
+        if with.len() == adv.next.len() {
+            // no behaviour that matches the trace up to this line is without a violation
+            let b = &eng.bad[with[0] as usize];
+            let (at, logged) = eng.line_at(adv.next[0], b.node);
+            let name = eng.prop_name(b);
+            let mut r = Report::new(
+                "property",
+                if b.init {
+                    format!("Property {} is violated by the initial state of the recorded behaviour.", name)
+                } else if logged {
+                    format!("Action property {} is violated by the recorded behaviour at line {}.", name, at)
+                } else {
+                    format!("Action property {} is violated by the recorded behaviour, in an unlogged step before line {}.", name, at)
+                },
+            );
+            r.name = Some(name.to_string());
+            r.line = Some(at);
+            r.matched = oi + 1;
+            r.candidates = adv.next.len();
+            r.last_matched = Some((index, line, adv.next.len()));
+            r.behavior = Some(eng.behavior_to(b.node));
+            // (what the notes on properties left open is settled now)
+            for &i in prop_notes.iter().rev() {
+                notes.remove(i);
+            }
+            r.notes = notes;
+            return Ok(r);
+        }
+        for &w in &with {
+            let b = &eng.bad[w as usize];
+            let what = format!("{} {}", if b.init { "Property" } else { "Action property" }, eng.prop_name(b));
+            if prop_noted.insert(what.clone()) {
+                let k = with.iter().filter(|&&x| eng.bad[x as usize].init == b.init && eng.bad[x as usize].prop == b.prop).count();
+                prop_notes.push(notes.len());
+                notes.push(format!(
+                    "{} is violated {} {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
+                    what,
+                    if b.init { "by the initial state on the way to" } else { "on the way to" },
+                    k,
+                    adv.next.len(),
+                    line
+                ));
+            }
+        }
         last = Some((index, line, adv.next.len()));
         frontier = adv.next;
     }
@@ -1262,9 +1427,22 @@ fn run(eng: &mut Engine) -> R<Report> {
     r.matched = eng.obs.len();
     r.candidates = frontier.len();
     r.last_matched = last;
+    // what a pass does not cover
+    let mut temporal: Vec<&str> = vec![];
+    for p in &model.live_props {
+        if !temporal.contains(&p.name.as_str()) {
+            temporal.push(&p.name);
+        }
+    }
+    if !temporal.is_empty() {
+        notes.push(format!(
+            "Temporal formulas of PROPERTY (liveness, fairness) are not checked: {}. A recorded run is finite; model-check the spec for them.",
+            temporal.join(", ")
+        ));
+    }
     r.notes = notes;
     if eng.opts.behavior {
-        r.behavior = Some(eng.behavior_to(frontier[0]));
+        r.behavior = Some(eng.behavior_to(eng.witness(&frontier)));
     }
     Ok(r)
 }
@@ -1465,6 +1643,10 @@ pub fn report_text(model: &Model, rep: &Report) -> String {
             o += &format!("Error: {}\n", rep.message);
             o += "The trace is a behaviour of the spec, so the spec itself allows this state and model checking finds it too: fix the model (or the invariant) first.\n";
         }
+        "property" => {
+            o += &format!("Error: {}\n", rep.message);
+            o += "The trace is a behaviour of the spec, so the spec itself allows this behaviour and model checking finds it too: fix the model (or the property) first.\n";
+        }
         "limit" => {
             o += &format!("Error: {}\n", rep.message);
             if let Some((_, l, c)) = rep.last_matched {
@@ -1489,7 +1671,7 @@ pub fn report_text(model: &Model, rep: &Report) -> String {
     if let Some(b) = &rep.behavior {
         o += match rep.status {
             "conforms" => "\nOne behaviour of the spec that matches the trace:\n",
-            "invariant" => "\nThe behaviour up to this point is:\n",
+            "invariant" | "property" => "\nThe behaviour up to this point is:\n",
             _ => "\nOne behaviour of the spec that matches the trace up to the last matched line:\n",
         };
         o += &behavior_text(model, b);
@@ -1521,9 +1703,13 @@ pub const USAGE: &str = concat!(
     "taken as unlogged. JSON is matched against the spec's value: an array is a sequence or a set, an\n",
     "object a record or a function, a string a string or a model value. {\"k\": 1, \"...\": 0} matches a\n",
     "record or function with at least the key k.\n\n",
+    "The INVARIANTs of the configuration are checked on the matched states, and of its PROPERTY entries\n",
+    "the action properties [][A]_v on every step and the predicates on the initial state. Temporal\n",
+    "formulas (liveness, fairness) are not checked: a recorded run is finite.\n\n",
     "Exit status: 0 the trace conforms, 20 it does not, 21 the trace is unreadable or malformed,\n",
     "22 too many candidate states (no verdict), 12 the recorded behaviour violates an invariant of the\n",
-    "configuration, 10 assumption, 150 parse error, 151 config error, 255 evaluation error.\n"
+    "configuration, 13 it violates a property of the configuration, 10 assumption, 150 parse error,\n",
+    "151 config error, 255 evaluation error.\n"
 );
 
 /// `everystate conform ...` (the arguments after `conform`).

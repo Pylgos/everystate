@@ -105,7 +105,7 @@ the string table and the settings as well as for the memory.
 | `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, and in the flat case the claim of new states by segment of the fingerprint set (`level_ids`). |
 | `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`). |
 | `src/simulate.rs` | `-simulate`: random behaviours with a seeded generator. |
-| `src/conform.rs` | Trace conformance, with its own JSON reader. |
+| `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns). |
 | `src/tshash.rs` | The node identifiers of `-dump dot`, kept bit-identical to the earlier TypeScript engine. |
 | `src/pcal/` | Port of the Java PlusCal translator, class by class (`tokenize`, `parse`, `symtab`, `explode`, `gen`, `trans`); output is byte-identical, including layout and checksums. |
