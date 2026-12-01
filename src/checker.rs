@@ -1758,7 +1758,7 @@ impl<'a> Checker<'a> {
         let props = &self.model.implied_actions;
         let mut memo = self.step_memo.borrow_mut();
         if memo.len() != props.len() {
-            *memo = props.iter().map(|p| crate::stepmemo::StepMemo::of(self.ev, p, self.nvars)).collect();
+            *memo = props.iter().map(|p| crate::stepmemo::StepMemo::of(self.ev, p, self.nvars, props.len())).collect();
         }
         let mut made = false;
         for (p, memo) in props.iter().zip(memo.iter_mut()) {
@@ -1905,7 +1905,7 @@ impl<'a> Checker<'a> {
         let parallel = self.par.is_some();
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
-        self.idmode = self.flat && !parallel && self.ext.is_none();
+        self.idmode = self.is_flat() && !parallel && self.ext.is_none();
         let props = !m.implied_actions.is_empty();
         // (the steps of a trace are taken again only when that can have no effect, and the states are
         // all kept when something reads them later: the recorded graph of temporal properties and -dump)

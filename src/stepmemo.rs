@@ -23,6 +23,8 @@ pub(crate) struct StepMemo {
     /// the variables `A` reads in the first state of a step, and in the second
     cur: Vec<u32>,
     nxt: Vec<u32>,
+    /// how many combinations each of the two sets may hold
+    max: usize,
     /// the combinations for which `A` is true
     holds: Keys,
     /// those (followed by the ids of `sub`) for which `A` is false and `v` has a value: a step that
@@ -42,14 +44,16 @@ pub(crate) struct StepMemo {
     total: (u64, u64),
 }
 impl StepMemo {
-    /// More combinations than this are not remembered (their steps are evaluated).
-    const MAX: usize = 1 << 18;
+    /// The combinations remembered for all the action properties of a model, in each of the two sets:
+    /// a property has its share, and a step with a combination beyond it is evaluated.
+    const ROOM: usize = 1 << 18;
     /// Every so many steps: when fewer than one in eight was known, the combinations are dropped and
     /// the property is evaluated on every step for a while (twice as long after each such try).
     const WINDOW: u32 = 1 << 13;
 
     /// None when what the property reads cannot be told, or evaluating it twice might not give the same.
-    pub(crate) fn of(ev: &Evaluator, p: &Pred, nvars: usize) -> Option<StepMemo> {
+    /// `props`: how many action properties the model has.
+    pub(crate) fn of(ev: &Evaluator, p: &Pred, nvars: usize, props: usize) -> Option<StepMemo> {
         let E::Op(K::BoxAct, a) = &p.e.e else { return None };
         let reads = |n: N| {
             let mut r = Reads { ev, seen: HashSet::new(), keep: vec![], bound: vec![], entry: false, out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
@@ -60,7 +64,7 @@ impl StepMemo {
         if !primed.is_empty() {
             return None;
         }
-        Some(StepMemo { sub, cur, nxt, holds: Keys::default(), quiet: Keys::default(), key: vec![], keyed: false, asked: 0, hits: 0, pause: 0, wait: Self::WINDOW as u64, total: (0, 0) })
+        Some(StepMemo { sub, cur, nxt, max: (Self::ROOM / props.max(1)).max(1 << 10), holds: Keys::default(), quiet: Keys::default(), key: vec![], keyed: false, asked: 0, hits: 0, pause: 0, wait: Self::WINDOW as u64, total: (0, 0) })
     }
     /// `v` is the same in both states of the step, by the ids of what it reads.
     fn still(&self, cur: &[Id], row: &[Id]) -> bool {
@@ -109,10 +113,10 @@ impl StepMemo {
             return;
         }
         if a {
-            if self.holds.len() < Self::MAX {
+            if self.holds.len() < self.max {
                 self.holds.insert(self.key.clone());
             }
-        } else if self.quiet.len() < Self::MAX && self.still(cur, row) {
+        } else if self.quiet.len() < self.max && self.still(cur, row) {
             let mut k = self.key.clone();
             k.extend(self.sub.iter().map(|&k| cur[k as usize]));
             self.quiet.insert(k);
