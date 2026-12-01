@@ -265,15 +265,15 @@ machine, 0.4.6 against the build with that change:
 |---|---:|---:|---:|
 | none | 1 | 7.3 | 7.4 |
 | `[][\A p \in DOMAIN meals : meals[p]' >= meals[p]]_vars` | 1 | 21.7 | 8.9 |
-| the same, written so that it cannot be remembered | 1 | 29.6 | 26.0 |
 | none | 4 | 3.5 | 3.6 |
 | `[][\A p \in DOMAIN meals : meals[p]' >= meals[p]]_vars` | 4 | 6.4 | 3.1 |
-| the same, written so that it cannot be remembered | 4 | 7.2 | 7.1 |
 
 The property reads one variable in each state of a step: 3,645 combinations in 6.6 million steps.
-The third and sixth rows put the comparison in an operator that primes its parameter
-(`Geq(v) == v' >= v`), which the analysis of what a property reads does not follow, so the property
-is evaluated on every step as before; what is left of the gain there is the search on ids.
+A property the analysis cannot follow (ENABLED, the parameter of a LAMBDA or of a LET operator under
+a prime) is evaluated on every step as before, and so is one that reads most of the state, whose
+combinations do not repeat. What is left of the gain then is the search on ids: the same property
+made opaque to the analysis took 29.6 s before and 26.0 s after with one worker, 7.2 s and 7.1 s
+with four.
 
 ## Machine and versions
 
