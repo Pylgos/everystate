@@ -251,6 +251,11 @@ impl Builder {
         Ok(())
     }
 
+    /// The name of a conjunct of a property, or of the body of a quantified one, in TLC's messages: where
+    /// it is written. (A conjunct that is the name of a definition is then called by that name.)
+    fn part_name(&self, e: N) -> String {
+        loc_str(&e.loc, &e.module_str().unwrap_or_default())
+    }
     fn process_prop(&mut self, e: N, ctx: &C, nm: &str) -> R<()> {
         let ev = self.ev;
         match &e.e {
@@ -270,8 +275,10 @@ impl Builder {
                             ctxs.push(c.clone());
                             Ok(false)
                         })?;
+                        // (TLC names a part that has no name of its own by where it is written)
+                        let part = self.part_name(body);
                         for c in &ctxs {
-                            self.process_prop(body, c, nm)?;
+                            self.process_prop(body, c, &part)?;
                         }
                         Ok(())
                     })();
@@ -284,7 +291,7 @@ impl Builder {
             }
             E::Op(K::And, a) => {
                 for c in a {
-                    self.process_prop(c, ctx, nm)?;
+                    self.process_prop(c, ctx, &self.part_name(c))?;
                 }
                 return Ok(());
             }
