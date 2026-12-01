@@ -398,9 +398,10 @@ impl<'a, 'o> Sim<'a, 'o> {
         let tr = self.compress(trace, None);
         let n = self.nvars;
         self.ck.states.clear();
-        self.ck.succ.clear();
-        self.ck.succ_act.clear();
+        self.ck.steps.clear();
         self.ck.inits.clear();
+        // the steps of each state of the behaviour, with their actions
+        let mut succ: Vec<Vec<(u32, u32)>> = vec![];
         let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut ids: Vec<u32> = Vec::with_capacity(tr.len());
         for t in &tr {
@@ -421,8 +422,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 None => {
                     let i = self.ck.states.len() as u32;
                     self.ck.states.push(t.state.clone());
-                    self.ck.succ.push(vec![]);
-                    self.ck.succ_act.push(vec![]);
+                    succ.push(vec![]);
                     bucket.push(i);
                     i
                 }
@@ -432,9 +432,14 @@ impl<'a, 'o> Sim<'a, 'o> {
         self.ck.inits.push(ids[0]);
         for i in 1..tr.len() {
             let (a, b) = (ids[i - 1] as usize, ids[i]);
-            if !self.ck.succ[a].contains(&b) {
-                self.ck.succ[a].push(b);
-                self.ck.succ_act[a].push(tr[i].action.unwrap_or(0) as u32);
+            if !succ[a].iter().any(|e| e.0 == b) {
+                succ[a].push((b, tr[i].action.unwrap_or(0) as u32));
+            }
+        }
+        for (a, steps) in succ.iter().enumerate() {
+            self.ck.steps.begin(a);
+            for &(b, act) in steps {
+                self.ck.steps.push(b, act);
             }
         }
         let live = self.live.as_mut().unwrap();

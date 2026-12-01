@@ -1238,6 +1238,9 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
     ck.generated += generated;
+    if record {
+        ck.steps.begin(sid);
+    }
     let mut fresh = 0u32;
     for _ in 0..entries {
         let e = &c.ent[at.ent];
@@ -1253,13 +1256,6 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
                         ck.parent.push(sid as u32);
                         ck.note_state(lvl + 1, e.fp);
                         ck.act.push(e.act as i32);
-                        if record {
-                            ck.succ.push(vec![]);
-                            ck.succ_act.push(vec![]);
-                            if let Some(ss) = &mut ck.succ_state {
-                                ss.push(vec![]);
-                            }
-                        }
                         found.bytes.extend_from_slice(bytes);
                         found.offs.push(found.bytes.len());
                         fresh += 1;
@@ -1272,11 +1268,8 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
             _ => e.fp as u32,
         };
         if record {
-            ck.succ[sid].push(id);
-            ck.succ_act[sid].push(e.act);
-            if let Some(ss) = &mut ck.succ_state {
-                ss[sid].push(de.borrow_mut().state(bytes, nvars));
-            }
+            ck.steps.push(id, e.act);
+            ck.steps.push_real(|| de.borrow_mut().state(bytes, nvars));
         }
     }
     ck.note_outdeg(fresh);
@@ -1303,6 +1296,7 @@ pub struct Par {
     /// the states the last parallel level found: the next level, already serialized
     next: Option<Arc<Batch>>,
     de: RefCell<De>,
+    rows: RowMemo,
     /// the numbers of values for numbered levels (see `Dict`); it outlives the workers, as the levels do
     dict: Arc<Dict>,
     t0: f64,
@@ -1317,9 +1311,59 @@ pub struct Par {
     busy: Vec<Arc<Busy>>,
 }
 
+/// What `Par::to_rows` remembers: the ids of composite values of variables, by their encodings. Most
+/// values of a state are those of states that became rows before it, and finding an encoding again
+/// costs less than decoding the value and finding its node. Emptied when it holds `ROW_MEMO` bytes
+/// (an entry counted with what the table and the allocator add to its encoding).
+#[derive(Default)]
+struct RowMemo {
+    ids: HashMap<Box<[u8]>, crate::hashcons::Id, FxBuild>,
+    bytes: usize,
+    /// per variable, how often its values were found again (`found`)
+    vars: Vec<Recur>,
+}
+/// Of the last `ROW_ROUND` values of a variable looked up, how many were found; `rare` when under one
+/// in eight of the round before were: a variable whose value is new in almost every state (a counter,
+/// a history) would only fill the memo, so of its new values every eighth is noted.
+#[derive(Default, Clone)]
+struct Recur {
+    looked: u32,
+    hits: u32,
+    news: u32,
+    rare: bool,
+}
+const ROW_MEMO: usize = 16 << 20;
+const ROW_ROUND: u32 = 1 << 12;
+impl RowMemo {
+    /// A value of variable `k` was looked up.
+    fn found(&mut self, k: usize, hit: bool) {
+        let v = &mut self.vars[k];
+        v.looked += 1;
+        v.hits += hit as u32;
+        if v.looked == ROW_ROUND {
+            v.rare = v.hits * 8 < v.looked;
+            (v.looked, v.hits) = (0, 0);
+        }
+    }
+    /// A new value of variable `k`, with id `x` and encoding `b`.
+    fn note(&mut self, k: usize, b: &[u8], x: crate::hashcons::Id) {
+        let v = &mut self.vars[k];
+        v.news = v.news.wrapping_add(1);
+        if v.rare && v.news % 8 != 0 {
+            return;
+        }
+        if self.bytes >= ROW_MEMO {
+            self.ids = Default::default();
+            self.bytes = 0;
+        }
+        self.bytes += b.len() + 48;
+        self.ids.insert(b.into(), x);
+    }
+}
+
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.succ_state.is_some() }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real() }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -1328,7 +1372,7 @@ pub fn prepare(ck: &mut Checker) {
             // (the workers load the specification while the first levels are searched sequentially)
             let busy: Vec<Arc<Busy>> = (0..cfg.workers).map(|_| Arc::default()).collect();
             let starting = Engine::spawn(&cfg, flags_of(ck), &busy).ok();
-            ck.par = Some(Box::new(Par { cfg, engine: None, starting, store: vec![], next: None, de: RefCell::new(De::default()), dict: Arc::new(Dict::new()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
+            ck.par = Some(Box::new(Par { cfg, engine: None, starting, store: vec![], next: None, de: RefCell::new(De::default()), rows: RowMemo::default(), dict: Arc::new(Dict::new()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
             ck.level_end = ck.head;
         }
     }
@@ -1397,6 +1441,7 @@ pub fn finish(ck: &mut Checker) {
         if ck.opts.record_graph {
             par.materialize(ck, 0);
             par.store = vec![];
+            par.rows = RowMemo::default();
         }
         ck.par = Some(par);
     }
@@ -1424,8 +1469,63 @@ impl Par {
             self.store.retain(|b| b.base + b.len() > head);
         }
     }
+    /// The states before `upto` become rows of ids, as the one-thread search keeps the states of a
+    /// recorded graph (`Checker::rows`), in the order of their numbers. The encodings of whole levels
+    /// among them are not kept.
+    fn to_rows(&mut self, ck: &mut Checker, upto: usize) {
+        let nv = ck.model.vars.len();
+        self.rows.vars.resize(nv, Recur::default());
+        for i in ck.store.count()..upto {
+            if !Rc::ptr_eq(&ck.states[i], &ck.empty) {
+                let s = std::mem::replace(&mut ck.states[i], ck.empty.clone());
+                s.with(|v| ck.store.push_values(v));
+                continue;
+            }
+            let b = self.store[..self.store.partition_point(|b| b.base <= i)].last().filter(|b| i - b.base < b.len());
+            let sb = match b {
+                Some(b) if b.nums.is_none() => b.get(i - b.base),
+                _ => {
+                    // (without variables there is no row, and the placeholder is the state)
+                    let s = self.load(i, nv).unwrap_or_else(|| ck.empty.clone());
+                    s.with(|v| ck.store.push_values(v));
+                    continue;
+                }
+            };
+            // an encoded state, one variable after the other: a composite value met before is known
+            // by its encoding (`RowMemo`)
+            let mut de = self.de.borrow_mut();
+            let mut pos = 0;
+            for k in 0..nv {
+                let start = pos;
+                let len = get_u(sb, &mut pos) as usize;
+                let (at, end) = (pos, pos + len);
+                pos = end;
+                let memo = sb[at] >= T_TUPLE;
+                if memo {
+                    let known = self.rows.ids.get(&sb[start..end]).copied();
+                    self.rows.found(k, known.is_some());
+                    if let Some(x) = known {
+                        ck.store.push_id(x);
+                        continue;
+                    }
+                }
+                let mut p = at;
+                let v = de.value(sb, &mut p);
+                debug_assert_eq!(p, end);
+                if let (Some(x), true) = (ck.store.push_value(&v), memo) {
+                    self.rows.note(k, &sb[start..end], x);
+                }
+            }
+        }
+        let kept = ck.store.count();
+        self.store.retain(|b| b.base + b.len() > kept);
+    }
     /// Rebuilds the states from `from` on that exist in serialized form only.
     fn materialize(&mut self, ck: &mut Checker, from: usize) {
+        if ck.rows {
+            // (rows are those of the first states: all of them)
+            return self.to_rows(ck, ck.states.len());
+        }
         for i in from..ck.states.len() {
             if Rc::ptr_eq(&ck.states[i], &ck.empty) {
                 if let Some(s) = self.load(i, ck.model.vars.len()) {
@@ -1436,6 +1536,9 @@ impl Par {
     }
     /// Rebuilds the states before `upto` that exist in serialized form only.
     fn materialize_upto(&mut self, ck: &mut Checker, upto: usize) {
+        if ck.rows {
+            return self.to_rows(ck, upto);
+        }
         for i in 0..upto {
             if Rc::ptr_eq(&ck.states[i], &ck.empty) {
                 if let Some(s) = self.load(i, ck.model.vars.len()) {
@@ -1490,7 +1593,7 @@ impl Par {
                     ck.depth = ck.depth.max(lvl + 1);
                 }
                 ck.sync_stats();
-                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| if Rc::ptr_eq(&ck.states[i], &ck.empty) { self.load(i, nvars).expect("parallel search: a state of the recorded graph was released") } else { ck.states[i].clone() });
+                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| if i >= ck.store.count() && Rc::ptr_eq(&ck.states[i], &ck.empty) { self.load(i, nvars).expect("parallel search: a state of the recorded graph was released") } else { ck.state_at(i) });
                 std::mem::swap(&mut ck.fps, &mut fps);
                 if let Some(r) = hit {
                     ck.fps = fps;
@@ -1602,7 +1705,6 @@ impl Par {
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
         let p = stop.min(n);
-        let record = ck.opts.record_graph;
         let mut found = Batch::new(ck.states.len());
         let mut pos = 0;
         let mut event: Option<Event> = None;
@@ -1631,13 +1733,6 @@ impl Par {
                     ck.note_state(1, e.fp);
                     ck.act.push(-1);
                     ck.inits.push(nid);
-                    if record {
-                        ck.succ.push(vec![]);
-                        ck.succ_act.push(vec![]);
-                        if let Some(ss) = &mut ck.succ_state {
-                            ss.push(vec![]);
-                        }
-                    }
                     ck.depth = ck.depth.max(1);
                     ck.init_distinct += 1;
                     found.bytes.extend_from_slice(frontier.get(c.start + k));
@@ -1791,7 +1886,7 @@ impl Par {
             _ => {
                 let mut f = Batch::new(a);
                 for i in a..b {
-                    if !ser_state(&ck.states[i], nvars, &mut f.bytes) {
+                    if !ser_state(&ck.state_at(i), nvars, &mut f.bytes) {
                         self.give_up(ck, events, UNSENDABLE);
                         return false;
                     }
@@ -1821,6 +1916,12 @@ impl Par {
         std::mem::swap(&mut ck.fps, fps_now);
         let job = eng.start_job(false, frontier, lvl, chunk);
         let record = ck.opts.record_graph;
+        if ck.rows {
+            // the states of the levels before this one are all expanded: they become rows while the
+            // workers expand this level
+            self.to_rows(ck, a);
+        }
+        let eng = self.engine.as_mut().unwrap();
         let mut found = Batch::new(b);
         let mut pos = 0;
         let mut pending: std::collections::BTreeMap<usize, ChunkOut> = Default::default();

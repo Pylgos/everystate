@@ -36,6 +36,8 @@ const cases = [
   ['liveness', [...S, 'SPECIFICATION Spec', 'PROPERTY Live'], 13, ''],
   ['liveness-view', [...S, 'SPECIFICATION Spec', 'PROPERTY Live', 'VIEW View'], 13, ''],
   ['liveness-symmetry', [...S, 'SPECIFICATION Spec', 'PROPERTY Live', 'SYMMETRY Perms'], 13, ''],
+  // (the states of a recorded graph are rows of value ids; SUBSET (0..x) is a value without an id)
+  ['liveness-subset-value', [...S, 'INIT Init', 'NEXT SubNext', 'PROPERTY Live', 'CHECK_DEADLOCK FALSE'], 13, ''],
   // one state in the whole graph prints / makes a new string: that level is finished sequentially, the rest stays parallel
   ['rare-print', [...S, 'INIT Init', 'NEXT RarePrintNext', 'INVARIANT TypeOK'], 0, 'once'],
   ['rare-new-string', [...S, 'INIT Init', 'NEXT RareStrNext', 'INVARIANT TypeOK'], 0, 'once'],

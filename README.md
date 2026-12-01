@@ -355,7 +355,12 @@ Memory: a safety check does not keep a state once it has been expanded, so beyon
 states share it holds 40 to 65 bytes per distinct state (the fingerprint twice, the parent and the
 action), with any number of workers: 732 MB for a 14-million-state model. A counterexample's states
 are found again by taking its steps. With temporal properties or `-dump` the states and the graph
-are all in memory.
+are all in memory, in a compact form: a state is four bytes per variable, with every distinct value
+of a variable kept once, and a step of the graph is eight bytes. The check of the properties itself
+holds the product of the graph and the properties' automaton for one branch at a time, which is then
+the larger part. A model of 482,756 states with large states (vector clocks, a set of messages, a
+history per node) and two properties peaks at 160 MB with one worker and 236 MB with four; one of
+1,267,765 small states, 6.5 million steps and six branches at 662 MB and 727 MB.
 
 ## Not supported
 
