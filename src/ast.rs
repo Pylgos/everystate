@@ -98,6 +98,9 @@ pub struct DefNode {
     /// LET definitions: modules::let_closed (-1 not computed) and the value of a closed constant one
     pub closed: Cell<i8>,
     pub cval: std::cell::RefCell<Option<crate::value::Value>>,
+    /// LET definitions: the end (line, column) of the RECURSIVE declaration of the same LET that names
+    /// this operator, if there is one. From there on the name can be used before its definition.
+    pub rec: Option<(u32, u32)>,
 }
 
 pub struct InstSubst {
@@ -187,9 +190,11 @@ impl Node {
 }
 
 pub enum Unit {
-    Variables(Vec<Name>),
-    Constants(Vec<Param>),
-    Recursive,
+    /// (with where the declaration is: a name can be used only after it)
+    Variables(Vec<Name>, Loc),
+    Constants(Vec<Param>, Loc),
+    /// RECURSIVE: the operators declared
+    Recursive(Vec<Name>, Loc),
     Def(DefNode),
     Instance(InstNode),
     Assume { name: Option<Name>, e: Node, loc: Loc, axiom: bool },

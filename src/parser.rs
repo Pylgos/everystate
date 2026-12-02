@@ -277,7 +277,7 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Variables(names)));
+                    return Ok(Some(Unit::Variables(names, [t.line, t.col, self.last.line, self.last.ec])));
                 }
                 "CONSTANT" | "CONSTANTS" => {
                     self.next()?;
@@ -288,17 +288,18 @@ impl Parser {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Constants(decls)));
+                    return Ok(Some(Unit::Constants(decls, [t.line, t.col, self.last.line, self.last.ec])));
                 }
                 "RECURSIVE" => {
                     self.next()?;
+                    let mut names = vec![];
                     loop {
-                        self.parse_op_decl()?;
+                        names.push(self.parse_op_decl()?.name);
                         if !self.eat_op(",")? {
                             break;
                         }
                     }
-                    return Ok(Some(Unit::Recursive));
+                    return Ok(Some(Unit::Recursive(names, [t.line, t.col, self.last.line, self.last.ec])));
                 }
                 "LOCAL" => {
                     self.next()?;
@@ -477,7 +478,7 @@ impl Parser {
             let loc = body.loc;
             body = Node::new(loc, E::FnDef { bounds: b, body: Box::new(body), recname: Some(name(&nm)), is_rec: Cell::new(false) });
         }
-        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], closed: Cell::new(-1), cval: Default::default() }))
+        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], closed: Cell::new(-1), cval: Default::default(), rec: None }))
     }
 
     // ---------- proofs (parsed and discarded) ----------
@@ -1237,19 +1238,26 @@ impl Parser {
             "LET" => {
                 self.next()?;
                 let mut defs = vec![];
+                // the operators declared RECURSIVE so far, and where
+                let mut rec: Vec<(Name, (u32, u32))> = vec![];
                 self.js.push(-1);
                 while !self.iskw("IN") {
                     if self.iskw("RECURSIVE") {
                         self.next()?;
                         loop {
-                            self.parse_op_decl()?;
+                            let d = self.parse_op_decl()?;
+                            rec.push((d.name, (self.last.line, self.last.ec)));
                             if !self.eat_op(",")? {
                                 break;
                             }
                         }
                         continue;
                     }
-                    defs.push(self.parse_def()?);
+                    let mut d = self.parse_def()?;
+                    if let LetDef::Def(dn) = &mut d {
+                        dn.rec = rec.iter().find(|r| r.0 == dn.name).map(|r| r.1);
+                    }
+                    defs.push(d);
                 }
                 self.js.pop();
                 self.expect_kw("IN")?;
