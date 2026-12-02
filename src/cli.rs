@@ -728,7 +728,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                     finish(151)
                 }
                 Fail::Tla(t) => {
-                    rep.plain(&t.msg);
+                    // a semantic error as SANY prints it: under its heading, after where it is
+                    match (&t.loc, &t.module) {
+                        _ if t.kind != "semantic" || t.msg.starts_with("Semantic errors:") => rep.plain(&t.msg),
+                        _ if t.msg.starts_with("line ") => rep.plain(&format!("Semantic errors:\n\n*** Errors: 1\n\n{}\n\n", t.msg)),
+                        (Some(l), Some(m)) => rep.plain(&format!("Semantic errors:\n\n*** Errors: 1\n\n{}\n\n{}\n\n", loc_str(l, m), t.msg)),
+                        _ => rep.plain(&t.msg),
+                    }
                     rep.msg(3002, 1, "Parsing or semantic analysis failed.");
                     finish(150)
                 }

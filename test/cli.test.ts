@@ -204,6 +204,31 @@ test('an invariant is reported the same when the states it holds in are remember
   fs.rmSync(dir, { recursive: true });
 });
 
+// SANY prints a semantic error under a heading, after where it is. (TLC's output for the same text.)
+test('a semantic error says where it is, as SANY does', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-sem-'));
+  const head = (n: number) => `Semantic errors:\n\n*** Errors: ${n}\n\n`;
+  const cases: [string, string, string][] = [
+    // an operator that is not defined
+    ['W', "EXTENDS Naturals\nVARIABLES x\nInit == x = 0\nNext == x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_vars(Next)", head(1) + "line 6, col 34 to line 6, col 37 of module W\n\nUnknown operator: `vars'.\n\n\n"],
+    // a prefix minus without Integers
+    ['M', "EXTENDS Naturals\nVARIABLES x\nNoneBase == -1\nInit == x = 0\nNext == x' = NoneBase", head(2) + "line 4, col 13 to line 4, col 13 of module M\n\nCould not find declaration or definition of symbol '-.'.\n\n\nline 4, col 13 to line 4, col 14 of module M\n\nCouldn't resolve prefix operator symbol `-.'.\n\n\n"],
+    // too many arguments: the arguments are what is pointed at
+    ['A', "EXTENDS Naturals\nVARIABLES x\nFoo(a) == a + 1\nInit == x = Foo(1, 2)\nNext == x' = x", head(1) + 'line 5, col 16 to line 5, col 21 of module A\n\nThe operator Foo requires 1 arguments.\n\n\n'],
+    // none where one is needed: the name is
+    ['B', "EXTENDS Naturals\nVARIABLES x\nFoo(a) == a + 1\nInit == x = Foo\nNext == x' = x", head(1) + 'line 5, col 13 to line 5, col 15 of module B\n\nThe operator Foo requires 1 arguments.\n\n\n'],
+  ];
+  for (const [name, body, said] of cases) {
+    fs.writeFileSync(path.join(dir, name + '.tla'), `---- MODULE ${name} ----\n${body}\n====\n`);
+    fs.writeFileSync(path.join(dir, name + '.cfg'), 'INIT Init\nNEXT Next\n');
+    const r = spawnSync(bin, [name + '.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 150, name);
+    assert.ok(r.stdout.includes(said + 'Error: Parsing or semantic analysis failed.\n'), `${name}: ${r.stdout}`);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
 // TLC names a part of a PROPERTY that has no name of its own (a conjunct, the body of a quantifier) by
 // where it is written, and a part that is the name of a definition by that name.
 test('the parts of a property are named as TLC names them', async () => {
