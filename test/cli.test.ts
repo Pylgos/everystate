@@ -229,6 +229,40 @@ test('a semantic error says where it is, as SANY does', async () => {
   fs.rmSync(dir, { recursive: true });
 });
 
+// `everystate` from npm is a launcher that runs the native binary. A signal sent to the launcher (kill,
+// timeout, a cancelled job) has to stop the check too, and the launcher ends as the checker did.
+test('the npm launcher passes a signal on to the checker', { skip: process.platform === 'win32' }, async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const { spawn, execFileSync } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-launcher-'));
+  fs.writeFileSync(path.join(dir, 'Big.tla'), "---- MODULE Big ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n====\n");
+  fs.writeFileSync(path.join(dir, 'Big.cfg'), 'INIT Init\nNEXT Next\n');
+  const launcher = path.resolve(import.meta.dirname, '../bin/everystate.mjs');
+  const env = { ...process.env, EVERYSTATE_BINARY: bin };
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const until = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await new Promise(r => setTimeout(r, 50)); return ok(); };
+  for (const [signal, status] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]] as [NodeJS.Signals, number][]) {
+    // (through a shell, to read the exit status a shell sees: 128 + the signal)
+    const sh = spawn('sh', ['-c', `"${process.execPath}" "${launcher}" Big.tla > /dev/null & echo $!; wait $!; echo "status $?"`], { cwd: dir, env });
+    let out = '';
+    sh.stdout.on('data', d => (out += d));
+    assert.ok(await until(() => /^\d+\n/.test(out)), 'the launcher started');
+    const pid = Number(out.split('\n')[0]);
+    let checker = 0;
+    assert.ok(await until(() => { try { checker = Number(execFileSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).trim().split('\n')[0]); } catch {} return checker > 0; }), 'the checker started');
+    process.kill(pid, signal);
+    assert.ok(await until(() => out.includes('status')), `${signal}: the launcher ended`);
+    assert.match(out, new RegExp(`status ${status}\n`), signal);
+    assert.ok(await until(() => !alive(checker)), `${signal}: the checker ended`);
+  }
+  // a check that ends by itself: its exit status is the launcher's
+  fs.writeFileSync(path.join(dir, 'Bad.tla'), "---- MODULE Bad ----\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x = 0\n====\n");
+  fs.writeFileSync(path.join(dir, 'Bad.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+  assert.equal(spawnSync(process.execPath, [launcher, 'Bad.tla'], { cwd: dir, env }).status, 12);
+  assert.equal(spawnSync(process.execPath, [launcher, '-config', 'None.cfg', 'Bad.tla'], { cwd: dir, env }).status, 151);
+  fs.rmSync(dir, { recursive: true });
+});
+
 // TLC names a part of a PROPERTY that has no name of its own (a conjunct, the body of a quantifier) by
 // where it is written, and a part that is the name of a definition by that name.
 test('the parts of a property are named as TLC names them', async () => {
