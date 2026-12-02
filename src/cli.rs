@@ -7,7 +7,9 @@ use crate::host::{timestamp, HostRef};
 use crate::intern::*;
 use crate::liveness::model_check;
 use crate::model::*;
-use crate::modules::{def_level, Loader, SourceResolver, Sym};
+use crate::ast::{Res, E, K, N};
+use crate::modules::{def_level, for_children, Def, Loader, SourceResolver, Sym};
+use std::collections::HashMap;
 use crate::pprint::ppr;
 use crate::stdlib::{build_stdlib, global_defs};
 use crate::value::fmt;
@@ -1164,6 +1166,52 @@ pub fn run_xml_exporter(argv: &[String], host: HostRef, library_paths: &[String]
     0
 }
 
+/// Which parameters of a definition are Leibniz, as SANY tells: all but those that occur in an argument
+/// of prime, ENABLED, UNCHANGED, \cdot, `[A]_v`, `<<A>>_v` or a temporal operator, or in an argument of
+/// another operator that is not Leibniz in it. `seen`: the definitions worked out, None while one is.
+fn leibniz_params(d: &'static Def, seen: &mut HashMap<usize, Option<Vec<bool>>>) -> Vec<bool> {
+    fn walk(n: N, under: bool, d: &'static Def, out: &mut Vec<bool>, seen: &mut HashMap<usize, Option<Vec<bool>>>) {
+        match &n.e {
+            E::Op(K::Prime | K::Enabled | K::Unchanged | K::Cdot | K::BoxAct | K::AngleAct | K::Always | K::Eventually | K::LeadsTo | K::Guarantee | K::Wf | K::Sf, a) => {
+                for x in a {
+                    walk(x, true, d, out, seen);
+                }
+            }
+            E::TQuant { body, .. } => walk(body, true, d, out, seen),
+            E::App { name, args, r, .. } => {
+                let of = match r.get() {
+                    Res::Local => {
+                        if let (true, Some(i)) = (under, d.params.iter().position(|p| p.name == *name)) {
+                            out[i] = false;
+                        }
+                        None
+                    }
+                    Res::Def(c) if c.builtin.get().is_none() && c.inst.is_none() && c.params.len() == args.len() => Some(leibniz_params(c, seen)),
+                    _ => None,
+                };
+                for (i, a) in args.iter().enumerate() {
+                    walk(a, under || of.as_ref().is_some_and(|l| !l[i]), d, out, seen);
+                }
+            }
+            _ => for_children(n, &mut |c| walk(c, under, d, out, seen)),
+        }
+    }
+    let me = d as *const Def as usize;
+    match seen.get(&me) {
+        Some(Some(l)) => return l.clone(),
+        // (a recursive operator, met inside itself)
+        Some(None) => return vec![true; d.params.len()],
+        None => {}
+    }
+    seen.insert(me, None);
+    let mut out = vec![true; d.params.len()];
+    if let Some(b) = d.body.get() {
+        walk(b, false, d, &mut out, seen);
+    }
+    seen.insert(me, Some(out.clone()));
+    out
+}
+
 fn xml_export(spec: &str, host: &HostRef, libs: &[String], library_paths: &[String], quiet: bool) -> i32 {
     let spec_path = if spec.ends_with(".tla") { spec.to_string() } else { format!("{}.tla", spec) };
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
@@ -1195,14 +1243,24 @@ fn xml_export(spec: &str, host: &HostRef, libs: &[String], library_paths: &[Stri
                     if d.builtin.get().is_some() {
                         continue;
                     }
+                    // the parameters: an entry each, and the list of them in the operator's own entry
+                    let leibniz = leibniz_params(d, &mut HashMap::new());
+                    let mut params = String::new();
+                    for (p, l) in d.params.iter().zip(&leibniz) {
+                        uid += 1;
+                        entries += &format!("<entry><UID>{}</UID><FormalParamNode><level>0</level><uniquename>{}</uniquename><arity>{}</arity></FormalParamNode></entry>", uid, esc(&p.name.to_string()), p.arity);
+                        params += &format!("<leibnizparam><FormalParamNodeRef><UID>{}</UID></FormalParamNodeRef>{}</leibnizparam>", uid, if *l { "<leibniz/>" } else { "" });
+                    }
+                    let params = if params.is_empty() { "<params/>".to_string() } else { format!("<params>{}</params>", params) };
                     uid += 1;
                     refs += &format!("<UserDefinedOpKindRef><UID>{}</UID></UserDefinedOpKindRef>", uid);
                     entries += &format!(
-                        "<entry><UID>{}</UID><UserDefinedOpKind><level>{}</level><uniquename>{}</uniquename><arity>{}</arity></UserDefinedOpKind></entry>",
+                        "<entry><UID>{}</UID><UserDefinedOpKind><level>{}</level><uniquename>{}</uniquename><arity>{}</arity>{}</UserDefinedOpKind></entry>",
                         uid,
                         def_level(d),
                         esc(&nm.to_string()),
-                        d.params.len()
+                        d.params.len(),
+                        params
                     );
                 }
             }
