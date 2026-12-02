@@ -267,9 +267,9 @@ A run the spec allows is also held to what the configuration checks on states an
 action properties `[][A]_v` on every step, unlogged ones included, and the predicates on the
 initial state (exit status 13). A trace that leaves variables or steps out can match several
 behaviours of the spec. A violation is then reported only when the trace leaves no doubt: every
-spec state consistent with a line violates the invariant, every behaviour that matches the trace
-violates a property. When only some do, the run conforms and a note says which check could not
-be decided. Temporal formulas (liveness, fairness) are not checked, because a recorded run is
+behaviour that matches the trace up to some line has one, be it of an invariant or of a property
+(a later line can settle what an earlier one left open). When only some do, the run conforms and
+a note says which check could not be decided. Temporal formulas (liveness, fairness) are not checked, because a recorded run is
 finite; a pass names them in a note.
 
 ## Agent skill

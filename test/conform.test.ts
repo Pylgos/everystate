@@ -275,6 +275,8 @@ Live == <>(x = 3)
 Mixed == StartsLow /\\ NoY /\\ <>(x = 3)
 Broken == [][x' = x + "a"]_x
 YSmall == y < 2
+YNotTwo == y # 2
+NoX == [][x' = x]_<<x, y>>
 ====
 `;
 /** The binary on Steps with these configuration entries: exit status, text report and the -json result. */
@@ -340,6 +342,24 @@ test('PROPERTY: when several behaviours match the trace, a violation is a verdic
   assert.deepEqual(init.notes, ['Property StartsLow is violated by the initial state on the way to 1 of the 2 spec states consistent with the trace at line 1. The trace does not say which state the system was in; model-check the spec.']);
   // a snapshot of an unchanged state is no step
   assert.equal(steps('PROPERTY NoY', [origin, origin, { state: { x: 1, y: 0 } }], ['-stutter']).code, 0);
+});
+
+test('a violation in some of the matching behaviours is a verdict once the trace rules the others out', () => {
+  // Asked with a trace specification, TLC finds behaviours that match these traces, and none once the
+  // steps to y = 2 (and, for the last trace, the steps that change x) are cut out.
+  const start = { state: { x: 0, y: 1 } };
+  // line 2 is (1,1) or (0,2), which violates YNotTwo; line 3 can only follow (0,2)
+  const open = steps('INVARIANT YNotTwo', [start, { state: {} }]);
+  assert.deepEqual([open.code, open.candidates, open.notes!.length], [0, 2, 1]);
+  const later = steps('INVARIANT YNotTwo', [start, { state: {} }, { state: { x: 0, y: 3 } }]);
+  assert.deepEqual([later.code, later.status, later.name, later.line, later.matched, later.notes], [12, 'invariant', 'YNotTwo', 2, 3, undefined]);
+  assert.equal(later.text.split('\n')[0], 'Error: Invariant YNotTwo is violated by the recorded behaviour at line 2.');
+  assert.deepEqual(later.behavior!.map(s => [s.line, s.state.y]), [[1, '1'], [2, '2']]);
+  // the way through (1,1) stays without a violation
+  assert.equal(steps('INVARIANT YNotTwo', [start, { state: {} }, { state: { x: 2 } }]).code, 0);
+  // one of the two states at line 2 violates the invariant, the step to the other the property
+  const mixed = steps('INVARIANT YNotTwo\nPROPERTY NoX', [start, { state: {} }]);
+  assert.deepEqual([mixed.code, mixed.status, mixed.name, mixed.line, mixed.notes], [13, 'property', 'NoX', 2, undefined]);
 });
 
 test('PROPERTY: temporal formulas are not checked, and a pass says so', () => {

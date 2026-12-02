@@ -111,8 +111,8 @@ export interface ConformResult {
   message?: string;
   /** invariant, property: its name */
   name?: string;
-  /** Trace line (for an array of objects: 1-based element position) of the failing observation; property:
-   *  of the violating step, or of the next observation when that step or the initial state is unlogged. */
+  /** Trace line (for an array of objects: 1-based element position) of the failing observation; invariant: of
+   *  the violating state; property: of the violating step, or of the next observation when that step or the initial state is unlogged. */
   line?: number;
   observations: number;
   /** Trace entries without `action` and `state`. */
