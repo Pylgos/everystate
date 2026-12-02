@@ -263,6 +263,28 @@ test('the npm launcher passes a signal on to the checker', { skip: process.platf
   fs.rmSync(dir, { recursive: true });
 });
 
+// -DTLA-Library=DIR[:DIR...] is how TLC's java command line names more directories of modules. The
+// checker's own command line takes it too (TLC's result for the same files: 4 generated, 4 distinct).
+test('-DTLA-Library names more directories to look for modules in', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-lib-'));
+  for (const d of ['lib', 'other', 'spec']) fs.mkdirSync(path.join(dir, d));
+  fs.writeFileSync(path.join(dir, 'lib/Shared.tla'), '---- MODULE Shared ----\nEXTENDS Naturals\nLimit == 3\n====\n');
+  fs.writeFileSync(path.join(dir, 'spec/Counter.tla'), "---- MODULE Counter ----\nEXTENDS Shared\nVARIABLE x\nInit == x = 0\nNext == x < Limit /\\ x' = x + 1\nBounded == x <= Limit\n====\n");
+  fs.writeFileSync(path.join(dir, 'spec/Counter.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Bounded\nCHECK_DEADLOCK FALSE\n');
+  const run = (...args: string[]) => spawnSync(bin, [...args, 'Counter.tla'], { cwd: path.join(dir, 'spec'), encoding: 'utf8' });
+  assert.match(run().stdout, /Cannot find source file for module Shared/);
+  for (const lib of ['../lib', `../other:${path.join(dir, 'lib')}`, '../other;../lib']) {
+    const r = run('-DTLA-Library=' + lib);
+    assert.equal(r.status, 0, lib);
+    assert.match(r.stdout, /4 states generated, 4 distinct states found/, lib);
+  }
+  // (a module beside the spec comes first)
+  fs.writeFileSync(path.join(dir, 'spec/Shared.tla'), '---- MODULE Shared ----\nEXTENDS Naturals\nLimit == 1\n====\n');
+  assert.match(run('-DTLA-Library=../lib').stdout, /2 states generated, 2 distinct states found/);
+  fs.rmSync(dir, { recursive: true });
+});
+
 // TLC names a part of a PROPERTY that has no name of its own (a conjunct, the body of a quantifier) by
 // where it is written, and a part that is the name of a definition by that name.
 test('the parts of a property are named as TLC names them', async () => {
