@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Launcher: runs the prebuilt native binary for this platform (shipped in ../native/<platform>-<arch>/),
 // or falls back to the WebAssembly build, which only prints a JSON result.
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -19,10 +19,18 @@ const args = process.argv.slice(2);
 
 const bin = nativeBinary();
 if (bin) {
-  const r = spawnSync(bin, args, { stdio: 'inherit' });
-  if (r.error) { console.error(`everystate: cannot run ${bin}: ${r.error.message}`); process.exit(1); }
-  if (r.signal) process.kill(process.pid, r.signal);
-  process.exit(r.status ?? 1);
+  // The checker runs as a child that is told of the signals this process is sent, so that kill,
+  // timeout and a cancelled job stop the check and not just the launcher. (A synchronous spawn keeps
+  // Node from seeing a signal until the child has ended.) This process ends as the child did.
+  const child = spawn(bin, args, { stdio: 'inherit' });
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const s of signals) process.on(s, () => child.kill(s));
+  child.on('error', e => { console.error(`everystate: cannot run ${bin}: ${e.message}`); process.exit(1); });
+  child.on('exit', (code, signal) => {
+    if (!signal) process.exit(code ?? 1);
+    for (const s of signals) process.removeAllListeners(s);
+    process.kill(process.pid, signal);
+  });
 } else {
   console.error(`everystate: no prebuilt binary for ${process.platform}-${process.arch}; using the WebAssembly build (JSON output only).`);
   process.argv = [process.argv[0], process.argv[1], ...args];
