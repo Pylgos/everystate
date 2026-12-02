@@ -15,9 +15,9 @@
 //! states matched to an observation, and of its PROPERTY entries the initial predicates on the first
 //! state and the action properties `[][A]_v` on every step, unlogged ones included. A trace can match
 //! several behaviours of the spec, and it does not say which one the system took. So a violation is a
-//! verdict about the run only when no match is without one: every state consistent with a line
-//! violates an invariant, or every behaviour that matches the trace up to a line violates a property.
-//! When only some do, the trace conforms and a note says so. Temporal formulas are not checked.
+//! verdict about the run only when no match is without one: every behaviour that matches the trace up
+//! to a line violates an invariant on a matched state, or a property. When only some do, the trace
+//! conforms and a note says so. Temporal formulas are not checked.
 use crate::checker::{CheckOptions, Checker};
 use crate::cli::{action_label, basename, dirname, file_resolver, path_join, path_resolve, setup_error_json, state_text};
 use crate::eval::StateRef;
@@ -684,17 +684,24 @@ struct Node {
     action: i32,
     /// index of the observation this state was matched to (NONE: an unobserved state)
     obs: u32,
-    /// index into `Engine::bad` of the first property violated on the way here (NONE: none is)
+    /// index into `Engine::bad` of the first violation on the way here (NONE: there is none)
     bad: u32,
 }
 
-/// A PROPERTY of the configuration violated by a behaviour.
+/// What a behaviour violates: an invariant on a matched state, or a PROPERTY of the configuration.
 struct Bad {
-    /// where the violation is complete: the initial state, or the state after the step
+    /// where the violation is complete: the state itself, or the state after the step
     node: u32,
-    /// index into `model.implied_inits` (`init`) or `model.implied_actions`
-    prop: u32,
-    init: bool,
+    /// index into `model.invariants`, `model.implied_inits` or `model.implied_actions`
+    rule: u32,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Invariant,
+    Init,
+    Action,
 }
 
 /// One state of a behaviour that matches the trace.
@@ -796,7 +803,7 @@ struct Engine<'a> {
     opts: ConformOptions,
     obs: Vec<Observation>,
     nodes: Vec<Node>,
-    /// the property violations found (`Node::bad`)
+    /// the violations found (`Node::bad`)
     bad: Vec<Bad>,
     /// Properties are evaluated and tell states apart. Off while `diagnose` only asks what is reachable.
     judge: bool,
@@ -871,7 +878,7 @@ impl<'a> Engine<'a> {
         Ok(None)
     }
 
-    /// The violation on the way to a node (NONE: none, or properties are not looked at).
+    /// The violation on the way to a node (NONE: none, or violations are not looked at).
     fn bad_of(&self, node: u32) -> u32 {
         if self.judge {
             self.nodes[node as usize].bad
@@ -902,10 +909,10 @@ impl<'a> Engine<'a> {
 
     /// `Node::bad` of the node about to be created: the violation on the way to its parent (`from`), or
     /// the one it completes itself.
-    fn bad_at(&mut self, from: u32, prop: Option<u32>, init: bool) -> u32 {
+    fn bad_at(&mut self, from: u32, prop: Option<u32>, kind: Kind) -> u32 {
         match prop {
-            Some(prop) if from == NONE => {
-                self.bad.push(Bad { node: self.nodes.len() as u32, prop, init });
+            Some(rule) if from == NONE => {
+                self.bad.push(Bad { node: self.nodes.len() as u32, rule, kind });
                 (self.bad.len() - 1) as u32
             }
             _ => from,
@@ -990,14 +997,14 @@ impl<'a> Engine<'a> {
                             None => next.push(id),
                         }
                         matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
-                        let bad = self.bad_at(from, prop, false);
+                        let bad = self.bad_at(from, prop, Kind::Action);
                         self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
                         created += 1;
                     }
                     if want_hidden {
                         visited.insert(h, clean);
                         new_level.push(self.nodes.len() as u32);
-                        let bad = self.bad_at(from, prop, false);
+                        let bad = self.bad_at(from, prop, Kind::Action);
                         self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
                         created += 1;
                     }
@@ -1031,7 +1038,7 @@ impl<'a> Engine<'a> {
         out
     }
 
-    /// The candidate to show a behaviour for: the first that is reached without violating a property.
+    /// The candidate to show a behaviour for: the first that is reached without a violation.
     fn witness(&self, frontier: &[u32]) -> u32 {
         frontier.iter().copied().find(|&f| self.nodes[f as usize].bad == NONE).unwrap_or(frontier[0])
     }
@@ -1053,9 +1060,13 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn prop_name(&self, b: &Bad) -> &'a str {
-        let props = if b.init { &self.model.implied_inits } else { &self.model.implied_actions };
-        &props[b.prop as usize].name
+    fn bad_name(&self, b: &Bad) -> &'a str {
+        let rules = match b.kind {
+            Kind::Invariant => &self.model.invariants,
+            Kind::Init => &self.model.implied_inits,
+            Kind::Action => &self.model.implied_actions,
+        };
+        &rules[b.rule as usize].name
     }
 
     fn label(&self, ai: usize) -> String {
@@ -1282,7 +1293,7 @@ fn run(eng: &mut Engine) -> R<Report> {
         if seen.insert(state_hash(&s, n)?) && eng.constraint_violated(None, &s)?.is_none() {
             frontier.push(eng.nodes.len() as u32);
             let prop = eng.violated(&s, None)?;
-            let bad = eng.bad_at(NONE, prop, true);
+            let bad = eng.bad_at(NONE, prop, Kind::Init);
             eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad });
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
@@ -1294,7 +1305,8 @@ fn run(eng: &mut Engine) -> R<Report> {
     let mut last: Option<(usize, usize, usize)> = None;
     let mut inv_noted: HashMap<String, ()> = HashMap::new();
     let mut prop_noted: HashSet<String> = HashSet::new();
-    let mut prop_notes: Vec<usize> = vec![];
+    // the notes on violations in some of the candidates
+    let mut open_notes: Vec<usize> = vec![];
     let mut notes: Vec<String> = vec![];
     for oi in 0..eng.obs.len() {
         let (index, line) = (eng.obs[oi].index, eng.obs[oi].line);
@@ -1338,11 +1350,18 @@ fn run(eng: &mut Engine) -> R<Report> {
             let mut violated: Vec<(u32, &str)> = vec![];
             for &id in &adv.next {
                 let s = eng.nodes[id as usize].state.clone();
-                for inv in &model.invariants {
+                for (i, inv) in model.invariants.iter().enumerate() {
                     match eng.ck.eval_pred(inv, &s, None) {
                         Ok(true) => {}
                         Ok(false) => {
                             violated.push((id, &inv.name));
+                            // The behaviours through this state carry the violation on. It goes before
+                            // a property violated by the step to the state, as in the model checker.
+                            let b = eng.nodes[id as usize].bad;
+                            if b == NONE || eng.bad[b as usize].node == id {
+                                eng.bad.push(Bad { node: id, rule: i as u32, kind: Kind::Invariant });
+                                eng.nodes[id as usize].bad = (eng.bad.len() - 1) as u32;
+                            }
                             break;
                         }
                         Err(e) => return Ok(Report::new("error", format!("Evaluating invariant {} failed.\n{}", inv.name, eng.describe(&e)))),
@@ -1364,6 +1383,7 @@ fn run(eng: &mut Engine) -> R<Report> {
             for (_, name) in &violated {
                 if inv_noted.insert(name.to_string(), ()).is_none() {
                     let k = violated.iter().filter(|v| v.1 == *name).count();
+                    open_notes.push(notes.len());
                     notes.push(format!(
                         "Invariant {} is violated in {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
                         name,
@@ -1374,31 +1394,30 @@ fn run(eng: &mut Engine) -> R<Report> {
                 }
             }
         }
-        // properties of the configuration on the behaviours that lead to the matched states
+        // The behaviours that lead to the matched states: the properties of the configuration, and the
+        // invariants on the states matched to earlier lines.
         let with: Vec<u32> = adv.next.iter().map(|&id| eng.nodes[id as usize].bad).filter(|&b| b != NONE).collect();
         if with.len() == adv.next.len() {
             // no behaviour that matches the trace up to this line is without a violation
             let b = &eng.bad[with[0] as usize];
             let (at, logged) = eng.line_at(adv.next[0], b.node);
-            let name = eng.prop_name(b);
-            let mut r = Report::new(
-                "property",
-                if b.init {
-                    format!("Property {} is violated by the initial state of the recorded behaviour.", name)
-                } else if logged {
-                    format!("Action property {} is violated by the recorded behaviour at line {}.", name, at)
-                } else {
-                    format!("Action property {} is violated by the recorded behaviour, in an unlogged step before line {}.", name, at)
-                },
-            );
+            let name = eng.bad_name(b);
+            let mut r = match b.kind {
+                Kind::Invariant => Report::new("invariant", format!("Invariant {} is violated by the recorded behaviour at line {}.", name, at)),
+                Kind::Init => Report::new("property", format!("Property {} is violated by the initial state of the recorded behaviour.", name)),
+                Kind::Action if logged => Report::new("property", format!("Action property {} is violated by the recorded behaviour at line {}.", name, at)),
+                Kind::Action => {
+                    Report::new("property", format!("Action property {} is violated by the recorded behaviour, in an unlogged step before line {}.", name, at))
+                }
+            };
             r.name = Some(name.to_string());
             r.line = Some(at);
             r.matched = oi + 1;
             r.candidates = adv.next.len();
             r.last_matched = Some((index, line, adv.next.len()));
             r.behavior = Some(eng.behavior_to(b.node));
-            // (what the notes on properties left open is settled now)
-            for &i in prop_notes.iter().rev() {
+            // (what the notes left open is settled now)
+            for &i in open_notes.iter().rev() {
                 notes.remove(i);
             }
             r.notes = notes;
@@ -1406,14 +1425,18 @@ fn run(eng: &mut Engine) -> R<Report> {
         }
         for &w in &with {
             let b = &eng.bad[w as usize];
-            let what = format!("{} {}", if b.init { "Property" } else { "Action property" }, eng.prop_name(b));
+            if b.kind == Kind::Invariant {
+                // (noted at its line)
+                continue;
+            }
+            let what = format!("{} {}", if b.kind == Kind::Init { "Property" } else { "Action property" }, eng.bad_name(b));
             if prop_noted.insert(what.clone()) {
-                let k = with.iter().filter(|&&x| eng.bad[x as usize].init == b.init && eng.bad[x as usize].prop == b.prop).count();
-                prop_notes.push(notes.len());
+                let k = with.iter().filter(|&&x| eng.bad[x as usize].kind == b.kind && eng.bad[x as usize].rule == b.rule).count();
+                open_notes.push(notes.len());
                 notes.push(format!(
                     "{} is violated {} {} of the {} spec states consistent with the trace at line {}. The trace does not say which state the system was in; model-check the spec.",
                     what,
-                    if b.init { "by the initial state on the way to" } else { "on the way to" },
+                    if b.kind == Kind::Init { "by the initial state on the way to" } else { "on the way to" },
                     k,
                     adv.next.len(),
                     line

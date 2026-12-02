@@ -165,7 +165,7 @@ Ambiguous on purpose: `[]` matches `<<>>` and `{}`; `{}` matches the empty funct
 | 150 / 151 | the spec / the `.cfg` does not parse |
 
 When the trace matches several behaviours of the spec (variables left out, `-hidden`), 12 and 13 are
-reported only if every one of them has the violation; if only some do, the run conforms and a
+reported only if every one of them has a violation; if only some do, the run conforms and a
 `Note:` says so. Temporal properties (`<>`, `~>`, fairness) are not checked: a recorded run is
 finite. A pass names them in a `Note:`, and the model check is what covers them.
 
