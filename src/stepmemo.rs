@@ -1,10 +1,13 @@
-//! Action properties in the search on ids.
+//! Action properties and invariants in a search on ids.
 //!
 //! An action property `[A]_v` is looked at on every step of the search, also a step to a state seen
-//! before. Evaluating it each time costs more than finding the step did, yet most properties read a
-//! few variables only and so see the same values again and again. `StepMemo` remembers, by the ids of
-//! the values a property reads (`hashcons`), the combinations for which it was found to hold; a step
-//! with such a combination is not evaluated. What a property reads is told from its text (`Reads`).
+//! before, and an invariant on every new state. Evaluating them each time costs more than finding the
+//! step did, yet most read a few variables only and so see the same values again and again.
+//! `StepMemo` remembers, by the ids of the values a property reads (`hashcons`), the combinations for
+//! which it was found to hold; a step with such a combination is not evaluated. An invariant is
+//! taken conjunct by conjunct (`conjuncts`), each with a memo of its own, and a conjunct that reads
+//! nothing a step changed holds after it because it held before. What a predicate reads is told from
+//! its text (`Reads`).
 use crate::ast::{Bound, DefNode, LetDef, LocalDef, Node, Param, Res, E, K, N};
 use crate::eval::{base_of, Bind, Evaluator, C};
 use crate::hashcons::{Id, NOT_INTERNED};
@@ -42,6 +45,8 @@ pub(crate) struct StepMemo {
     wait: u64,
     /// (EVERYSTATE_EVAL_STATS: the same two counts, before the last look)
     total: (u64, u64),
+    /// (EVERYSTATE_EVAL_STATS: a conjunct of an invariant: the steps that changed nothing it reads)
+    same: u64,
 }
 impl StepMemo {
     /// The combinations remembered for all the action properties of a model, in each of the two sets:
@@ -64,7 +69,31 @@ impl StepMemo {
         if !primed.is_empty() {
             return None;
         }
-        Some(StepMemo { sub, cur, nxt, max: (Self::ROOM / props.max(1)).max(1 << 10), holds: Keys::default(), quiet: Keys::default(), key: vec![], keyed: false, asked: 0, hits: 0, pause: 0, wait: Self::WINDOW as u64, total: (0, 0) })
+        Some(Self::new(sub, cur, nxt, props))
+    }
+    fn new(sub: Vec<u32>, cur: Vec<u32>, nxt: Vec<u32>, props: usize) -> StepMemo {
+        StepMemo { sub, cur, nxt, max: (Self::ROOM / props.max(1)).max(1 << 10), holds: Keys::default(), quiet: Keys::default(), key: vec![], keyed: false, asked: 0, hits: 0, pause: 0, wait: Self::WINDOW as u64, total: (0, 0), same: 0 }
+    }
+    /// For a predicate on one state (a conjunct of an invariant), asked about the state a step leads
+    /// to. None as for `of`. `props`: how many such predicates the model has.
+    pub(crate) fn of_state(ev: &Evaluator, e: N, ctx: &C, nvars: usize, props: usize) -> Option<StepMemo> {
+        let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+        if !r.expr(e, false, ctx) || r.out[1].contains(&true) {
+            return None;
+        }
+        let reads = r.out[0].iter().enumerate().filter(|x| *x.1).map(|x| x.0 as u32).collect();
+        Some(Self::new(vec![], vec![], reads, props))
+    }
+    /// `known` for a predicate on one state (`of_state`), in the state with ids `row` that a step from
+    /// the state with ids `cur` leads to (None: an initial state). The state the step comes from
+    /// satisfies the predicate, so a step that changes nothing the predicate reads keeps it.
+    pub(crate) fn known_after(&mut self, cur: Option<&[Id]>, row: &[Id]) -> bool {
+        if cur.is_some_and(|cur| self.nxt.iter().all(|&k| cur[k as usize] == row[k as usize] && row[k as usize] < NOT_INTERNED)) {
+            self.keyed = false;
+            self.same += 1;
+            return true;
+        }
+        self.known(&[], row)
     }
     /// `v` is the same in both states of the step, by the ids of what it reads.
     fn still(&self, cur: &[Id], row: &[Id]) -> bool {
@@ -125,6 +154,29 @@ impl StepMemo {
     pub(crate) fn report(&self) -> String {
         let (asked, hits) = (self.total.0 + self.asked as u64, self.total.1 + self.hits as u64);
         format!("reads {} + {} variables, {} in the subscript; {} steps asked about, {} known; {} + {} combinations", self.cur.len(), self.nxt.len(), self.sub.len(), asked, hits, self.holds.len(), self.quiet.len())
+    }
+    /// (of a conjunct of an invariant)
+    pub(crate) fn report_state(&self) -> String {
+        let (asked, hits) = (self.total.0 + self.asked as u64, self.total.1 + self.hits as u64);
+        format!("reads {} variables; {} states unchanged in them, {} asked about, {} known; {} combinations", self.nxt.len(), self.same, asked, hits, self.holds.len())
+    }
+}
+
+/// The conjuncts of the predicate `e`, in the order they are evaluated in: a conjunction is taken
+/// apart, also behind the name of a definition without parameters. `e` holds exactly when all of them
+/// do, and evaluating them in turn up to the first that does not hold is evaluating `e`.
+pub(crate) fn conjuncts(ev: &Evaluator, e: N, ctx: &C, depth: u32, out: &mut Vec<(N, C)>) {
+    match &e.e {
+        E::Op(K::And, a) if depth < 64 => {
+            for c in a {
+                conjuncts(ev, c, ctx, depth + 1, out);
+            }
+        }
+        E::App { args, r, .. } if depth < 64 && args.is_empty() && matches!(r.get(), Res::Def(_)) => match ev.expand_app(e, ctx) {
+            Ok(Some((body, c))) => conjuncts(ev, body, &c, depth + 1, out),
+            _ => out.push((e, ctx.clone())),
+        },
+        _ => out.push((e, ctx.clone())),
     }
 }
 

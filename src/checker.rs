@@ -736,6 +736,11 @@ pub struct Checker<'a> {
     pub(crate) lean: bool,
     /// The search on ids: one per action property, None for one that is evaluated on every step.
     step_memo: std::cell::RefCell<Vec<Option<crate::stepmemo::StepMemo>>>,
+    /// The search on ids: for every invariant its conjuncts (`stepmemo::conjuncts`), None for one that
+    /// is evaluated on every new state; and whether the invariant has to be evaluated on the state
+    /// last asked about (`invariants_known`).
+    inv_memo: std::cell::RefCell<Vec<Vec<Option<crate::stepmemo::StepMemo>>>>,
+    inv_need: std::cell::RefCell<Vec<bool>>,
     /// `lean`: the fingerprint of every state, by which `rebuild_trace` knows a state again. (The
     /// fingerprint set then holds no ids: see `FpSet`.)
     pub(crate) fp_of: Vec<u64>,
@@ -833,6 +838,8 @@ impl<'a> Checker<'a> {
             ext,
             lean: false,
             step_memo: Default::default(),
+            inv_memo: Default::default(),
+            inv_need: Default::default(),
             fp_of: vec![],
             level_end: usize::MAX,
             last_progress: 0.0,
@@ -988,6 +995,11 @@ impl<'a> Checker<'a> {
             let mut out = p.report();
             for (p, m) in self.model.implied_actions.iter().zip(self.step_memo.borrow().iter()) {
                 out += &format!("action property {}: {}\n", p.name, m.as_ref().map_or("evaluated on every step".into(), |m| m.report()));
+            }
+            for (p, parts) in self.model.invariants.iter().zip(self.inv_memo.borrow().iter()) {
+                for (k, m) in parts.iter().enumerate() {
+                    out += &format!("invariant {}, conjunct {}: {}\n", p.name, k + 1, m.as_ref().map_or("evaluated on every new state".into(), |m| m.report_state()));
+                }
             }
             out
         })
@@ -1801,6 +1813,50 @@ impl<'a> Checker<'a> {
         }
         None
     }
+    /// A search on ids: whether every invariant is known to hold in the new state with ids `row`, which a
+    /// step from the state with ids `cur` leads to, without evaluating any: each of its conjuncts
+    /// reads nothing the step changed, or was found to hold with the values it reads (`StepMemo`).
+    /// When not, `invariant_needed` says which invariants have to be evaluated; `invariant_holds` is
+    /// to be told of each that was found to hold.
+    pub(crate) fn invariants_known(&self, cur: &[crate::hashcons::Id], row: &[crate::hashcons::Id]) -> bool {
+        let invs = &self.model.invariants;
+        let mut memo = self.inv_memo.borrow_mut();
+        if memo.len() != invs.len() {
+            let parts: Vec<Vec<(N, C)>> = invs
+                .iter()
+                .map(|p| {
+                    let mut out = vec![];
+                    crate::stepmemo::conjuncts(self.ev, p.e, &p.ctx, 0, &mut out);
+                    out
+                })
+                .collect();
+            let n = parts.iter().map(|p| p.len()).sum();
+            *memo = parts.iter().map(|p| p.iter().map(|(e, ctx)| crate::stepmemo::StepMemo::of_state(self.ev, e, ctx, self.nvars, n)).collect()).collect();
+        }
+        let mut need = self.inv_need.borrow_mut();
+        need.clear();
+        for parts in memo.iter_mut() {
+            // (every conjunct is asked, so that each one that is not known can be noted)
+            let mut all = true;
+            for m in parts.iter_mut() {
+                all &= m.as_mut().is_some_and(|m| m.known_after(Some(cur), row));
+            }
+            need.push(!all);
+        }
+        !need.contains(&true)
+    }
+    /// After `invariants_known`: invariant `i` has to be evaluated.
+    pub(crate) fn invariant_needed(&self, i: usize) -> bool {
+        self.inv_need.borrow().get(i).copied().unwrap_or(true)
+    }
+    /// After `invariants_known`: invariant `i` was evaluated in that state, and holds.
+    pub(crate) fn invariant_holds(&self, i: usize, row: &[crate::hashcons::Id]) {
+        if let Some(parts) = self.inv_memo.borrow_mut().get_mut(i) {
+            for m in parts.iter_mut().flatten() {
+                m.note(true, &[], row);
+            }
+        }
+    }
     /// An invariant in a state: compiled code when there is some and it succeeds, else the tree-walker.
     pub(crate) fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {
         if let Some(plans) = &self.plans {
@@ -2099,9 +2155,12 @@ impl<'a> Checker<'a> {
                         }
                         continue;
                     }
+                    // (with debug assertions an invariant known to hold is evaluated all the same)
+                    let quiet = m.invariants.is_empty() || self.invariants_known(&cur_ids, row) && !cfg!(debug_assertions);
                     match row_fps[i] {
-                        Some(fp) if m.invariants.is_empty() => {
-                            // a new state that nothing looks at: no values are built for it
+                        Some(fp) if quiet => {
+                            // a new state that nothing looks at, or whose invariants are known to hold
+                            // (`invariants_known`): no values are built for it
                             self.fps.put(fp, self.set_id());
                             self.store.push_row(row, &r);
                             self.states.push(self.empty.clone());
@@ -2246,7 +2305,14 @@ impl<'a> Checker<'a> {
                 }
                 if unseen {
                     for (ii, inv) in m.invariants.iter().enumerate() {
-                        match self.eval_invariant(ii, &t) {
+                        // (the search on ids: an invariant known to hold in this state is not evaluated)
+                        let known = idmode && !self.invariant_needed(ii);
+                        if known && !cfg!(debug_assertions) {
+                            continue;
+                        }
+                        let holds = self.eval_invariant(ii, &t);
+                        assert!(!known || matches!(holds, Ok(true)), "invariant {}: a state known to satisfy it does not", inv.name);
+                        match holds {
                             Err(e) => {
                                 let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), Some(self.trace_plus(sid, &t, ai, id)));
                                 r.code = Some(2111);
@@ -2267,7 +2333,12 @@ impl<'a> Checker<'a> {
                                 }
                                 return r;
                             }
-                            Ok(true) => {}
+                            Ok(true) => {
+                                if idmode && !known {
+                                    let r = idrows.borrow();
+                                    self.invariant_holds(ii, r.row(i, nv).unwrap_or(&recipe_row));
+                                }
+                            }
                         }
                     }
                 }

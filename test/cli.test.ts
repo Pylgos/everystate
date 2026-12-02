@@ -171,6 +171,39 @@ test('a counterexample rebuilt from released states is the one the search stored
   fs.rmSync(dir, { recursive: true });
 });
 
+// An invariant is not evaluated on a new state when each of its conjuncts reads nothing the step
+// changed, or was found to hold with the values it reads (`StepMemo`). What is reported is what
+// evaluating every invariant on every state reports (`-dump` makes the search do that): a violation
+// found late, by a conjunct behind a definition; an invariant that stops with an error; and one whose
+// second conjunct is what fails, after the first was known for hundreds of states.
+test('an invariant is reported the same when the states it holds in are remembered', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-inv-'));
+  const next = "Init == x = 0 /\\ y = 0 /\\ z = 0\nNext == \\/ x < 40 /\\ x' = x + 1 /\\ UNCHANGED <<y, z>>\n        \\/ y' = (y + 1) % 5 /\\ UNCHANGED <<x, z>>\n        \\/ z' = 1 - z /\\ UNCHANGED <<x, y>>\n";
+  const specs: Record<string, string> = {
+    InvLate: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}Small == x < 40 \\/ y < 4\nInv == /\\ y \\in 0..4\n       /\\ z \\in {0, 1}\n       /\\ Small`,
+    InvError: `EXTENDS Naturals, TLC\nVARIABLES x, y, z\n${next}Inv == z \\in {0, 1} /\\ Assert(x < 30 \\/ y < 3, "too far")`,
+    InvSecond: `EXTENDS Naturals\nVARIABLES x, y, z\n${next}Inv == x + y >= 0 /\\ (x = 37 => y + z < 5)`,
+  };
+  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));
+  for (const [name, body] of Object.entries(specs)) {
+    fs.writeFileSync(path.join(dir, name + '.tla'), `---- MODULE ${name} ----\n${body}\n====\n`);
+    fs.writeFileSync(path.join(dir, name + '.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+    const run = (args: string[], env: Record<string, string> = {}) => spawnSync(bin, [...args, name + '.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+    const every = run(['-dump', path.join(dir, name + '.dump')]);
+    assert.notEqual(every.status, 0, name);
+    assert.match(report(every.stdout), /State 30: /, name);
+    for (const [args, env] of [[[], {}], [[], { EVERYSTATE_EVAL: 'tree' }], [[], { EVERYSTATE_STEP_CACHE: 'off' }], [['-workers', '2'], { EVERYSTATE_PAR_MIN: '1' }]] as [string[], Record<string, string>][]) {
+      const r = run(args, env);
+      assert.equal(r.status, every.status, `${name} ${args.join(' ')} ${JSON.stringify(env)}`);
+      assert.equal(report(r.stdout), report(every.stdout), `${name} ${args.join(' ')} ${JSON.stringify(env)}`);
+    }
+    // (states were known, not evaluated: else this test compares the old path with itself)
+    assert.match(run([], { EVERYSTATE_EVAL_STATS: '1' }).stderr, /invariant Inv, conjunct 1: reads [^\n]* [1-9]\d+ (states unchanged|known)/, name);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
 // TLC names a part of a PROPERTY that has no name of its own (a conjunct, the body of a quantifier) by
 // where it is written, and a part that is the name of a definition by that name.
 test('the parts of a property are named as TLC names them', async () => {
