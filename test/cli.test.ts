@@ -229,6 +229,30 @@ test('a semantic error says where it is, as SANY does', async () => {
   fs.rmSync(dir, { recursive: true });
 });
 
+// Which PROPERTY a liveness counterexample is reported for: TLC evaluates every temporal property of the
+// configuration on the behaviour it found and names those it violates, by their names in the
+// configuration, also for a property that is a conjunction or quantified. -json gives the first.
+// (TLC's "Temporal property X was violated." for the same files; for the last, "Both and ReachesAll".)
+test('-json names the property a liveness counterexample violates', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-live-name-'));
+  fs.writeFileSync(path.join(dir, 'TwoProps.tla'), [
+    '---- MODULE TwoProps ----', 'EXTENDS Naturals', 'VARIABLE x', 'Init == x = 0', "Next == x' = (x + 1) % 3", 'Spec == Init /\\ [][Next]_x /\\ WF_x(Next)',
+    'ReachesTwo == <>(x = 2)', 'ReachesFive == <>(x = 5)', 'Both == ReachesTwo /\\ ReachesFive', 'ReachesAll == \\A i \\in {1, 7} : <>(x = i)',
+    "Mixed == x = 0 /\\ [][x' # x]_x /\\ <>(x = 5)", 'Inner == <>(x = 1) /\\ <>(x = 6)', 'Outer == ReachesTwo /\\ Inner', '====', ''].join('\n'));
+  const named: [string, string][] = [['ReachesTwo ReachesFive', 'ReachesFive'], ['ReachesFive ReachesTwo', 'ReachesFive'], ['ReachesFive', 'ReachesFive'], ['Both', 'Both'],
+    ['ReachesAll', 'ReachesAll'], ['Mixed', 'Mixed'], ['Outer', 'Outer'], ['ReachesTwo Both ReachesAll', 'Both']];
+  for (const [props, name] of named) {
+    fs.writeFileSync(path.join(dir, 'P.cfg'), `SPECIFICATION Spec\nPROPERTY ${props}\n`);
+    for (const args of [[], ['-workers', '2']]) {
+      const r = spawnSync(bin, [...args, '-json', '-config', 'P.cfg', 'TwoProps.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, EVERYSTATE_PAR_MIN: '1' } });
+      const out = JSON.parse(r.stdout);
+      assert.deepEqual([r.status, out.status, out.name], [13, 'liveness', name], `${props} ${args.join(' ')}`);
+    }
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
 // `everystate` from npm is a launcher that runs the native binary. A signal sent to the launcher (kill,
 // timeout, a cancelled job) has to stop the check too, and the launcher ends as the checker did.
 test('the npm launcher passes a signal on to the checker', { skip: process.platform === 'win32' }, async () => {

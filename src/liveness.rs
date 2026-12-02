@@ -122,6 +122,8 @@ pub struct Liveness<'a, 'b> {
     state_cache: Vec<Vec<u8>>,
     edge_cache: Vec<Vec<u8>>,
     groups: Option<Vec<Group>>,
+    /// the temporal parts of the properties, in the order of `Model::live_props`
+    props: Vec<L>,
     pub tautology: bool,
 }
 
@@ -141,6 +143,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             state_cache: vec![],
             edge_cache: vec![],
             groups: None,
+            props: vec![],
             tautology: false,
         }
     }
@@ -591,7 +594,71 @@ impl<'a, 'b> Liveness<'a, 'b> {
         for p in &m.live_props {
             props.push(self.to_live(p.e, &p.ctx)?);
         }
-        Ok(mk_junc(true, vec![fair, mk_junc(false, props.iter().map(mk_not).collect())]))
+        let whole = mk_junc(true, vec![fair, mk_junc(false, props.iter().map(mk_not).collect())]);
+        self.props = props;
+        Ok(whole)
+    }
+
+    /// The truth of `x` at every position of the behaviour that goes through the states `st` and then
+    /// on from position `back`, for ever (`back` the last position: it stutters there).
+    fn on_lasso(&self, x: &LE, st: &[StateRef], back: usize) -> R<Vec<bool>> {
+        let n = st.len();
+        Ok(match x {
+            LE::Bool(v) => vec![*v; n],
+            LE::Atom { id, lvl } => {
+                let mut v = Vec::with_capacity(n);
+                for i in 0..n {
+                    let next = &st[if i + 1 < n { i + 1 } else { back }];
+                    v.push(self.eval_atom(*id, &st[i], if *lvl <= 1 { None } else { Some(next) })?);
+                }
+                v
+            }
+            LE::Not(a, _) => self.on_lasso(a, st, back)?.iter().map(|b| !b).collect(),
+            LE::And(xs, _) | LE::Or(xs, _) => {
+                let and = matches!(x, LE::And(..));
+                let mut v = vec![and; n];
+                for y in xs {
+                    for (a, b) in v.iter_mut().zip(self.on_lasso(y, st, back)?) {
+                        *a = if and { *a && b } else { *a || b };
+                    }
+                }
+                v
+            }
+            LE::Always(a) | LE::Eventually(a) => {
+                // (from a position of the cycle the behaviour visits all of the cycle; from one before
+                // it, that position and what the next one visits)
+                let all = matches!(x, LE::Always(_));
+                let mut v = self.on_lasso(a, st, back)?;
+                let cycle = if all { v[back..].iter().all(|b| *b) } else { v[back..].iter().any(|b| *b) };
+                for b in v[back..].iter_mut() {
+                    *b = cycle;
+                }
+                for i in (0..back).rev() {
+                    v[i] = if all { v[i] && v[i + 1] } else { v[i] || v[i + 1] };
+                }
+                v
+            }
+        })
+    }
+    /// The property that a counterexample is reported for, as TLC decides it: the first PROPERTY of the
+    /// configuration that the behaviour violates (`loop_to`: where it goes on from after its last
+    /// state; negative: it stutters). None when that cannot be told.
+    fn violated(&self, steps: &[TraceStep], loop_to: i64) -> Option<String> {
+        let names = &self.model.live_props;
+        if names.iter().all(|p| p.name == names[0].name) {
+            return names.first().map(|p| p.name.clone());
+        }
+        let st: Vec<StateRef> = steps.iter().map(|s| s.state.clone()).collect();
+        let back = if loop_to < 0 { st.len().checked_sub(1)? } else { loop_to as usize };
+        if back >= st.len() || self.props.len() != names.len() {
+            return None;
+        }
+        for (p, x) in names.iter().zip(&self.props) {
+            if !*self.on_lasso(x, &st, back).ok()?.first()? {
+                return Some(p.name.clone());
+            }
+        }
+        None
     }
 
     /// Normalise the temporal formulas; returns the number of tableau branches (0 = nothing to check).
@@ -1226,11 +1293,11 @@ impl<'a, 'b> Liveness<'a, 'b> {
             have_loop_action = loop_action.is_some();
         }
         let stutter = steps.len() - 1 == loop_start && !have_loop_action;
-        let names: Vec<&String> = self.model.live_props.iter().map(|p| &p.name).collect();
         let mut r = c.result("liveness");
-        r.name = if names.len() == 1 { Some(names[0].clone()) } else { None };
+        let loop_to = if stutter { -1 } else { loop_start as i64 };
+        r.name = self.violated(&steps, loop_to);
         r.trace = Some(steps);
-        r.loop_to = Some(if stutter { -1 } else { loop_start as i64 });
+        r.loop_to = Some(loop_to);
         r.loop_action = loop_action;
         Ok(r)
     }
@@ -1362,6 +1429,8 @@ struct OnflyGroup {
 pub struct Onfly {
     atoms: Vec<Atom>,
     groups: Vec<OnflyGroup>,
+    /// `Liveness::props`
+    props: Vec<L>,
 }
 const NO_PAIR: u32 = u32::MAX;
 
@@ -1479,6 +1548,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
     let c: &Checker = ck;
     let mut live = Liveness::new(c.model, c);
     live.atoms = std::mem::take(&mut of.atoms);
+    live.props = of.props.clone();
     let mut found: R<Option<CheckResult>> = Ok(None);
     for g in of.groups.iter_mut() {
         match g.step(&live, c, sid, load) {
@@ -1507,9 +1577,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
                     steps.push(TraceStep { state: load(c, s), action, id: s as i64 });
                 }
                 let mut r = c.result("liveness");
-                if c.model.live_props.len() == 1 {
-                    r.name = Some(c.model.live_props[0].name.clone());
-                }
+                r.name = live.violated(&steps, -1);
                 r.trace = Some(steps);
                 r.loop_to = Some(-1);
                 r.finite = true;
@@ -1656,6 +1724,8 @@ pub struct PreparedLiveness {
     atoms: Vec<Atom>,
     atom_ids: HashMap<(usize, usize), usize>,
     groups: Vec<Group>,
+    /// `Liveness::props`
+    props: Vec<L>,
     pub branches: usize,
     /// what `check_upto` keeps from one check of a growing graph to the next: the graph and the values
     /// of the predicates on its states and edges
@@ -1693,7 +1763,7 @@ impl PreparedLiveness {
             r.print_summary = false;
             return Err(r);
         }
-        Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), branches, kept: Kept::default() }))
+        Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), props: live.props, branches, kept: Kept::default() }))
     }
 
     /// The branches whose counterexamples can end in a finite prefix (see `Onfly`); None if there are none.
@@ -1727,7 +1797,7 @@ impl PreparedLiveness {
         if groups.is_empty() {
             return None;
         }
-        Some(Box::new(Onfly { atoms: self.atoms.clone(), groups }))
+        Some(Box::new(Onfly { atoms: self.atoms.clone(), groups, props: self.props.clone() }))
     }
 
     /// Checks the graph recorded in `checker` (states, successors, initial states). Nothing is carried
@@ -1749,6 +1819,7 @@ impl PreparedLiveness {
         let mut live = Liveness::new(model, checker);
         live.atoms = std::mem::take(&mut self.atoms);
         live.atom_ids = std::mem::take(&mut self.atom_ids);
+        live.props = self.props.clone();
         let k = std::mem::take(&mut self.kept);
         live.s = k.s;
         live.e_start = k.e_start;
