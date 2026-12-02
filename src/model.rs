@@ -97,6 +97,8 @@ struct Builder {
     implied_actions: Vec<Pred>,
     fairness: Vec<Pred>,
     live_props: Vec<Pred>,
+    /// the PROPERTY entry being taken apart: what TLC calls each of its temporal parts
+    prop: String,
     next_pred: Option<(N, C, String)>,
 }
 
@@ -309,7 +311,7 @@ impl Builder {
                     self.invariants.push(Pred { name: nm2, e: arg, ctx: ctx.clone() });
                     return Ok(());
                 }
-                self.live_props.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
+                self.live_props.push(Pred { name: self.prop.clone(), e, ctx: ctx.clone() });
                 return Ok(());
             }
             _ => {}
@@ -318,7 +320,7 @@ impl Builder {
         if l <= 1 {
             self.implied_inits.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
         } else if l == 3 {
-            self.live_props.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
+            self.live_props.push(Pred { name: self.prop.clone(), e, ctx: ctx.clone() });
         } else {
             return config_err(format!("The property {} is an action-level formula; TLC can only check action properties of the form [][A]_v.", nm));
         }
@@ -498,7 +500,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
         }
     }
 
-    let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], next_pred: None };
+    let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], prop: String::new(), next_pred: None };
     let mut constraints = vec![];
     let mut action_constraints = vec![];
     let mut postconditions = vec![];
@@ -610,6 +612,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
 
     // ---- properties ----
     for n in &cfg.properties {
+        b.prop = n.to_string();
         b.process_prop(mk_app(n, get_def(n, "property")?), &None, n)?;
     }
 

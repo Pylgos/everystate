@@ -349,8 +349,7 @@ test('PROPERTY: temporal formulas are not checked, and a pass says so', () => {
   assert.deepEqual([r.code, r.notes], [0, [note('Live')]]);
   assert.equal(r.text, `Trace conforms: 2 observations matched; the recorded run is a behaviour of Steps.\nNote: ${note('Live')}\n`);
   // a PROPERTY in parts: its initial predicate and its action property are checked, the rest is named
-  // (the temporal part of Mixed has no name of its own: it is called by where it is written, as in TLC's messages)
-  assert.deepEqual(steps('PROPERTIES Mixed Live', trace).notes, [note('line 15, col 30 to line 15, col 38 of module Steps, Live')]);
+  assert.deepEqual(steps('PROPERTIES Mixed Live', trace).notes, [note('Mixed, Live')]);
   const step = steps('PROPERTY Mixed', [...trace, { state: { x: 1, y: 1 } }]);
   assert.deepEqual([step.code, step.name, step.line, step.notes], [13, 'NoY', 3, undefined]);
   assert.deepEqual([steps('PROPERTY Mixed', [{ state: { x: 0, y: 1 } }, { state: { x: 1 } }]).name], ['StartsLow']);
