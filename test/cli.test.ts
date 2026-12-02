@@ -367,3 +367,32 @@ test('an action property is reported the same when its steps are remembered', as
   }
   fs.rmSync(dir, { recursive: true });
 });
+
+// The XMLExporter stand-in lists the parameters of an operator as SANY does: an entry for each with its
+// name and arity, and in the operator's entry a reference to each, marked Leibniz unless the parameter
+// occurs under a prime, ENABLED, UNCHANGED or a temporal operator, also through another operator.
+// (What SANY's exporter gives for the same module.)
+test('the XMLExporter stand-in lists the parameters of an operator', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-xml-'));
+  fs.writeFileSync(path.join(dir, 'Leib.tla'), [
+    '---- MODULE Leib ----', 'EXTENDS Naturals', 'VARIABLE n', 'Plain(a) == a + 1', "Primed(v) == v' >= v", "En(v) == ENABLED (n' = v)", 'Via(w) == Primed(w)',
+    'Box(p) == [](p > 0)', "Two(a, b) == a = b'", "Hi(F(_), x) == F(x)'", 'Apply(F(_), x) == F(x)', 'Init == n = 0', "Next == n' = n", '====', ''].join('\n'));
+  const r = spawnSync(bin, ['java', '-cp', '_', 'tla2sany.xml.XMLExporter', '-o', '-I', '.', 'Leib.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  const formal = new Map([...r.stdout.matchAll(/<entry><UID>(\d+)<\/UID><FormalParamNode><level>0<\/level><uniquename>([^<]*)<\/uniquename><arity>(\d+)<\/arity><\/FormalParamNode><\/entry>/g)].map(m => [m[1], `${m[2]}/${m[3]}`]));
+  const params = (op: string) => {
+    const body = new RegExp(`<UserDefinedOpKind><level>\\d</level><uniquename>${op}</uniquename><arity>(\\d+)</arity>(.*?)</UserDefinedOpKind>`).exec(r.stdout)!;
+    return [body[1], ...[...body[2].matchAll(/<leibnizparam><FormalParamNodeRef><UID>(\d+)<\/UID><\/FormalParamNodeRef>(<leibniz\/>)?<\/leibnizparam>/g)].map(m => formal.get(m[1]) + (m[2] ? ' leibniz' : ''))];
+  };
+  assert.deepEqual(params('Plain'), ['1', 'a/0 leibniz']);
+  assert.deepEqual(params('Primed'), ['1', 'v/0']);
+  assert.deepEqual(params('En'), ['1', 'v/0']);
+  assert.deepEqual(params('Via'), ['1', 'w/0']);
+  assert.deepEqual(params('Box'), ['1', 'p/0']);
+  assert.deepEqual(params('Two'), ['2', 'a/0 leibniz', 'b/0']);
+  assert.deepEqual(params('Hi'), ['2', 'F/1', 'x/0']);
+  assert.deepEqual(params('Apply'), ['2', 'F/1 leibniz', 'x/0 leibniz']);
+  assert.match(r.stdout, /<uniquename>Init<\/uniquename><arity>0<\/arity><params\/><\/UserDefinedOpKind>/);
+  fs.rmSync(dir, { recursive: true });
+});
