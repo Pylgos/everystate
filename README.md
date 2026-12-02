@@ -291,6 +291,7 @@ everystate [options] SPEC[.tla]
   -dump dot,actionlabels FILE   write the state graph
   -workers N|auto  search with N threads
   -store sqlite:FILE   keep the states in a SQLite database (a build with --features sqlite)
+  -DTLA-Library=DIR[:DIR...]   more directories to look for modules in, after the spec's own
 ```
 
 Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error,
