@@ -257,6 +257,24 @@ struct ChunkOut {
     /// of its step
     live: Vec<u8>,
     aux: Vec<u64>,
+    /// `-coverage`: the action of every successor generated, state after state, and per state where
+    /// its successors end (`ChunkOut::acts_of`)
+    acts: Vec<u32>,
+    acts_end: Vec<u32>,
+}
+impl ChunkOut {
+    /// `-coverage`: notes the actions of the successors of the state that has just been expanded.
+    fn cover(&mut self, acts: impl Iterator<Item = u32>) {
+        self.acts.extend(acts);
+        self.acts_end.push(self.acts.len() as u32);
+    }
+    /// The actions of the successors of state `k` of the chunk (nothing without `-coverage`).
+    fn acts_of(&self, k: usize) -> &[u32] {
+        match self.acts_end.get(k) {
+            Some(&end) => &self.acts[if k == 0 { 0 } else { self.acts_end[k - 1] as usize }..end as usize],
+            None => &[],
+        }
+    }
 }
 /// Who found each fingerprint first in a level, as far as the workers can tell while they expand it
 /// (id mode, `Par::level_ids`): fingerprint -> the smallest position (state of the level, successor)
@@ -407,6 +425,8 @@ struct Flags {
     /// they also tell the steps of a state apart by the states they lead to
     bits: bool,
     real: bool,
+    /// ... and the action of every successor (`-coverage`)
+    cover: bool,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
@@ -490,7 +510,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
             return;
         }
     };
-    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
+    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
     let mut scratch = Scratch::default();
     if flags.bits {
         // this thread's copy of what the main thread has (`liveness::model_check`): the same
@@ -548,7 +568,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     break;
                 }
                 let end = (start + job.chunk).min(n);
-                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![] };
+                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![], acts: vec![], acts_end: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
@@ -696,6 +716,9 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
             return Some(Event::Check);
         }
         out.src.push((acts.len() as u64 + extra, (out.ent.len() - first) as u32));
+        if flags.cover {
+            out.cover(acts.iter().copied());
+        }
         return None;
     }
     if ck.successors(s, succs, acts).is_err() {
@@ -780,6 +803,9 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         plan.eval_state(ck, s, &mut out.live);
     }
     out.src.push((succs.len() as u64 + extra, (out.ent.len() - first) as u32));
+    if flags.cover {
+        out.cover(acts.iter().copied());
+    }
     None
 }
 
@@ -954,6 +980,9 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         return Some(Event::Check);
     }
     out.src.push((n as u64 + extra, (out.ent.len() - first) as u32));
+    if flags.cover {
+        out.cover(rows.meta.found.iter().map(|f| f.act));
+    }
     None
 }
 
@@ -1317,6 +1346,9 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
     ck.generated += generated;
+    if let Some(t) = ck.cover.as_deref_mut() {
+        t.count(c.acts_of(k));
+    }
     if record && ck.bits.is_none() {
         ck.steps.begin(sid);
     }
@@ -1452,7 +1484,7 @@ impl RowMemo {
 
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real) }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real), cover: ck.cover.is_some() }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -1938,6 +1970,9 @@ impl Par {
                 let sid = a + c.start + k;
                 let (generated, entries) = c.src[k];
                 ck.generated += generated;
+                if let Some(t) = ck.cover.as_deref_mut() {
+                    t.count(c.acts_of(k));
+                }
                 let mut fresh = 0u32;
                 for _ in 0..entries {
                     let e = &c.ent[ei];

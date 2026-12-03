@@ -128,6 +128,8 @@ pub(crate) struct Reporter {
     /// Simulation mode only: the label of the first state of a trace (TLC names the initial predicate
     /// there instead of printing `<Initial predicate>`).
     pub(crate) init_label: RefCell<Option<String>>,
+    /// `-coverage`: the report, printed in front of the final state counts (once)
+    pub(crate) coverage: RefCell<Option<Vec<CoverLine>>>,
 }
 impl Reporter {
     // cls: 0 none, 1 error, 2 bug, 3 warning, 4 state
@@ -150,6 +152,39 @@ impl Reporter {
     pub(crate) fn now(&self) -> String {
         timestamp(self.host.now_ms())
     }
+    /// TLC's coverage report (`CostModelCreator.report`), as far as it is about the initial predicates
+    /// and the actions: see CONFORMANCE.md for the lines of TLC's that are left out.
+    /// `t0`: when the run started (TLC has another last line after five minutes).
+    pub(crate) fn coverage(&self, t0: f64) {
+        let Some(lines) = self.coverage.borrow_mut().take() else { return };
+        self.msg(2201, 0, &format!("The coverage statistics at {} (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).", self.now()));
+        for l in &lines {
+            self.msg(if l.init { 2773 } else { 2772 }, 0, &format!("{}: {}:{}", l.label, l.distinct, l.generated));
+        }
+        if self.host.now_ms() - t0 > 300_000.0 {
+            self.msg(2777, 0, "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).");
+        } else {
+            self.msg(2202, 0, "End of statistics.");
+        }
+    }
+}
+
+/// The `coverage` member of the `-json` result: the lines of the report.
+fn coverage_json(lines: &[CoverLine]) -> String {
+    let mut o = String::from(",\"coverage\":[");
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        o += "{\"label\":";
+        json_str(&l.label, &mut o);
+        if l.init {
+            o += ",\"init\":true";
+        }
+        o += &format!(",\"distinct\":{},\"generated\":{}}}", l.distinct, l.generated);
+    }
+    o.push(']');
+    o
 }
 
 pub(crate) fn exit_code(status: &str) -> i32 {
@@ -185,7 +220,7 @@ pub(crate) fn exit_of(res: &CheckResult) -> i32 {
 fn arity1(a: &str) -> bool {
     matches!(
         a,
-        "-workers" | "-fp" | "-metadir" | "-seed" | "-depth" | "-fpmem" | "-coverage" | "-checkpoint" | "-maxSetSize" | "-fpbits" | "-userFile" | "-recover" | "-aril"
+        "-workers" | "-fp" | "-metadir" | "-seed" | "-depth" | "-fpmem" | "-checkpoint" | "-maxSetSize" | "-fpbits" | "-userFile" | "-recover" | "-aril"
             | "-dfid" | "-suppressMessages" | "-messagesAsErrors" | "-inv" | "-invlevel" | "-postCondition" | "-teSpecOutDir"
     )
 }
@@ -467,6 +502,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let (mut deadlock, mut tool, mut json) = (true, false, false);
     let mut dump: Option<Dump> = None;
     let mut workers: usize = 1;
+    let mut coverage = false;
     // EVERYSTATE_LNCHECK_FIRST: the number of expanded states at the first periodic liveness check (test hook)
     let mut lncheck = match std::env::var("EVERYSTATE_LNCHECK_FIRST").ok().and_then(|v| v.parse::<usize>().ok()) {
         Some(first) => LnCheck::Periodic { first },
@@ -505,6 +541,25 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             "-config" => {
                 i += 1;
                 config = argv.get(i).cloned();
+            }
+            "-coverage" => {
+                // TLC: the minutes between two reports during the run. The report is printed at the end only.
+                i += 1;
+                match argv.get(i).map(|n| n.parse::<i32>()) {
+                    Some(Ok(n)) if n.wrapping_mul(60000) >= 0 => coverage = true,
+                    Some(Ok(_)) => {
+                        host.print("Error: Error: expect a nonnegative integer for -coverage option.\n");
+                        return 1;
+                    }
+                    Some(Err(_)) => {
+                        host.print(&format!("Error: Error: An integer for coverage report interval required. But encountered {}\n", argv[i]));
+                        return 1;
+                    }
+                    None => {
+                        host.print("Error: Error: coverage report interval required.\n");
+                        return 1;
+                    }
+                }
             }
             "-lncheck" => {
                 // TLC (TLC.java, TLCGlobals.doLiveness): the value is lower-cased; final and seqfinal check
@@ -640,7 +695,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             cfg_path = in_dir;
         }
     }
-    let rep = Reporter { tool, host: host.clone(), init_label: RefCell::new(None) };
+    let rep = Reporter { tool, host: host.clone(), init_label: RefCell::new(None), coverage: RefCell::new(None) };
     let t0 = host.now_ms();
     let parsed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![]));
     let mut libs = vec![dir.clone()];
@@ -810,7 +865,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return finish(151);
         }
     };
-    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store }, &mut events);
+    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par, store, coverage }, &mut events);
     let first = events.first;
     if let Some(d) = &dump {
         if let Err(e) = write_dump(&model, &checker, d, &host) {
@@ -820,9 +875,14 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     if json {
         // (a postcondition after a violation is evaluated for what it does; the result is the violation)
         crate::liveness::postconditions_after(&model, &res);
-        host.print(&format!("{}\n", result_json(&model, &res, false)));
+        let mut o = result_json(&model, &res, false);
+        if let Some(lines) = checker.coverage().filter(|_| res.print_summary) {
+            o.insert_str(o.len() - 1, &coverage_json(&lines));
+        }
+        host.print(&format!("{}\n", o));
         return exit_of(&res);
     }
+    *rep.coverage.borrow_mut() = checker.coverage();
     if first {
         rep.msg(2189, 0, "Computing initial states...");
     }
@@ -975,6 +1035,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         );
     };
     let summary = || {
+        rep.coverage(t0);
         if rep.tool {
             progress_line();
         }
@@ -1056,6 +1117,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
             }
             post(res);
             rep.msg(2267, 0, &format!("Finished checking temporal properties in 00s at {}", rep.now()));
+            rep.coverage(t0);
             if rep.tool {
                 progress_line();
             }

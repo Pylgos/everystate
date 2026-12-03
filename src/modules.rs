@@ -35,6 +35,8 @@ pub struct Builtin {
 
 pub struct Inst {
     pub orig: &'static Def,
+    /// the INSTANCE statement this operator comes from
+    pub loc: Loc,
     pub substs: Rc<Vec<InstSubst>>,
     pub nparams: usize,
     pub env_cache: RefCell<Option<Option<Rc<Ctx>>>>,
@@ -47,6 +49,9 @@ pub struct Def {
     pub module: Name,
     pub local: bool,
     pub loc: Loc,
+    /// The left-hand side of the definition: for an operator of an INSTANCE, that of the instance
+    /// (the statement, when it has no name). TLC's coverage report names an action by it.
+    pub head: Loc,
     pub builtin: Cell<Option<&'static Builtin>>,
     pub inst: Option<Inst>,
     pub cache: RefCell<Option<Value>>,
@@ -64,6 +69,7 @@ impl Def {
             module,
             local,
             loc,
+            head: loc,
             builtin: Cell::new(None),
             inst: None,
             cache: RefCell::new(None),
@@ -440,7 +446,9 @@ impl Loader {
                     }
                 }
                 Unit::Def(dn) => {
-                    let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
+                    let mut def = Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc);
+                    def.head = dn.head;
+                    let def = leak(def);
                     add(&mut info, outer, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
                     // (usable after the definition, or already after a RECURSIVE declaration)
@@ -494,7 +502,8 @@ impl Loader {
                         let mut params = u.params.clone();
                         params.extend(sd.params.iter().cloned());
                         let mut def = Def::new(dname, params, None, me, u.local, sd.loc);
-                        def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
+                        def.head = u.head;
+                        def.inst = Some(Inst { orig: sd, loc: u.loc, substs: substs.clone(), nparams: u.params.len(), env_cache: RefCell::new(None) });
                         let def = leak(def);
                         add(&mut info, outer, me, dname, Sym::Def(def), u.local, sd.loc)?;
                     }
@@ -786,7 +795,8 @@ impl Loader {
                                         let mut params = d.params.clone();
                                         params.extend(sd.params.iter().cloned());
                                         let mut def = Def::new(name(&format!("{}!{}", prefix, nm)), params, None, m.name.unwrap(), true, sd.loc);
-                                        def.inst = Some(Inst { orig: sd, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
+                                        def.head = d.head;
+                                        def.inst = Some(Inst { orig: sd, loc: d.loc, substs: substs.clone(), nparams: d.params.len(), env_cache: RefCell::new(None) });
                                         idefs.push(leak(def));
                                     }
                                 }
@@ -952,7 +962,8 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
     if let Some(inst) = &d.inst {
         let o = sub_def(full, inst.orig, parts, exact)?;
         let mut def = Def::new(full, [&d.params[..inst.nparams], &o.params[..]].concat(), None, d.module, true, d.loc);
-        def.inst = Some(Inst { orig: o, substs: inst.substs.clone(), nparams: inst.nparams, env_cache: RefCell::new(None) });
+        def.head = d.head;
+        def.inst = Some(Inst { orig: o, loc: inst.loc, substs: inst.substs.clone(), nparams: inst.nparams, env_cache: RefCell::new(None) });
         return Ok(leak(def));
     }
     let Some(body) = d.body.get() else { return Err(format!("Cannot take subexpression of `{}'.", d.name)) };
@@ -998,7 +1009,7 @@ fn sub_def(full: Name, d: &'static Def, parts: &'static [Sel], exact: bool) -> R
             }
             SelK::Name(x) => {
                 let defs = match &n.e {
-                    E::Let { defs, .. } if !n.wraps[depth..].iter().any(|w| matches!(w, Wrap::Bullet)) => *defs,
+                    E::Let { defs, .. } if !n.wraps[depth..].iter().any(|w| matches!(w, Wrap::Bullet(..))) => *defs,
                     _ => return Err("A name selector here must be from a LET clause.".into()),
                 };
                 let ld = defs.iter().find_map(|ld| match ld {

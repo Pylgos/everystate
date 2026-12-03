@@ -70,6 +70,37 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   and print the value on one line: comparing values of different kinds, a field that a record does not
   have, a non-boolean condition, `Len` and `Append` of something that is not a sequence, an operator of
   `Integers` on a non-integer (TLC: "Cannot cast ...").
+- `-coverage N`: of TLC's report, the lines for the initial predicates and the actions are printed
+  (`<Init ...>: 3:6`, `<Inc ...>: 5:18`; -tool codes 2201, 2773, 2772, 2202, and 2777 for the last
+  line after five minutes), once, at the end of the run. On 47 small models (test/coverage: every shape
+  of action and initial predicate we know TLC to name differently, clean runs, invariant and action
+  property violations, also under SYMMETRY, VIEW and a CONSTRAINT, deadlocks, evaluation errors in
+  an action, an invariant and the initial states, a successor with an undefined variable, a temporal
+  counterexample) and 18 models of tlaplus/Examples the lines are TLC's. Not done:
+  - TLC's other lines: the number of distinct values of each variable, the lines for invariants,
+    properties, constraints and action constraints, and the indented cost lines of every
+    subexpression. TLC has no option that prints the report without them (any `-coverage N` with N >= 0
+    prints all of it), so everystate's report is a part of TLC's. They need a count on every
+    expression evaluated, which the compiled plans and the step cache do not have.
+  - The reports during the run (every N minutes in TLC, at a progress report).
+  - `-simulate`: TLC prints the report twice there, and after a violation its figures depend on how
+    far the other threads got; everystate prints none.
+  - A temporal property that TLC checks with a tableau (`P ~> Q`, `[](P => []Q)`): while TLC builds
+    the graph it generates the successors of some states again and counts them, so its `generated`
+    figures are higher than everystate's (SimpleAllocator: Request 183:702 in TLC, 183:576 here). The
+    `distinct` figures agree, and so does everything for `[]<>P`, `<>[]P`, `<>P` and fairness.
+  - After a temporal counterexample TLC adds the states it generates again along it, so the figures
+    follow the behaviour printed: they are TLC's only when everystate prints the counterexample TLC
+    prints, and TLC does not find the same one in every run.
+  - An operator defined in a LET and used as an action is one action here and one line, named after
+    it. TLC takes its body apart like any definition: `LET L(i) == Op(i, y) IN L(1) \/ L(2)` is
+    `<Op ...>` lines in TLC and an `<L ...>` line here, and a disjunction in the body is one line.
+  - What a `Print` in an action prints, TLC prints again when it generates the behaviour of a
+    violation again (with and without `-coverage`); everystate does not.
+  - A successor with an undefined variable: of the action that gave it, TLC counts every successor
+    when it prints the behaviour; everystate those up to that one.
+  - An intermediate state of `A \cdot B` is not counted for an action, and after a stack overflow
+    nothing is added for the behaviour printed; neither was compared with TLC.
 - Periodic liveness checking (TLC's default, `-lncheck default`): TLC checks the partial state graph 3 s
   after the search starts and then once a minute, by the clock; everystate when 65536 states have been
   expanded and then at every fourfold growth. When such a check finds a violation, the run stops with

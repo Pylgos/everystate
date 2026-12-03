@@ -437,6 +437,7 @@ impl Parser {
             name: None,
             params: vec![],
             loc: [t.line, t.col, self.last.line, self.last.ec],
+            head: [t.line, t.col, self.last.line, self.last.ec],
             inst_defs: OnceCell::new(),
             inst_substs: OnceCell::new(),
         })
@@ -487,12 +488,14 @@ impl Parser {
         } else {
             return self.fail("Expected a definition or declaration");
         }
+        let head = [t.line, t.col, self.last.line, self.last.ec];
         self.expect_op("==")?;
         if self.iskw("INSTANCE") {
             let mut inst = self.parse_instance()?;
             inst.name = Some(name(&nm));
             inst.params = params;
             inst.loc = [t.line, t.col, self.last.line, self.last.ec];
+            inst.head = head;
             return Ok(LetDef::Inst(inst));
         }
         let mut body = self.parse_expr()?;
@@ -500,7 +503,7 @@ impl Parser {
             let loc = body.loc;
             body = Node::new(loc, E::FnDef { bounds: b, body: Box::new(body), recname: Some(name(&nm)), is_rec: Cell::new(false) });
         }
-        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], closed: Cell::new(-1), cval: Default::default(), rec: None }))
+        Ok(LetDef::Def(DefNode { name: name(&nm), params, body, local: false, loc: [t.line, t.col, self.last.line, self.last.ec], head, closed: Cell::new(-1), cval: Default::default(), rec: None }))
     }
 
     // ---------- proofs (parsed and discarded) ----------
@@ -966,7 +969,7 @@ impl Parser {
         let kind = if bullet == "/\\" { K::And } else { K::Or };
         if items.len() == 1 {
             let mut it = items.pop().unwrap();
-            it.wraps.insert(0, Wrap::Bullet);
+            it.wraps.insert(0, Wrap::Bullet(matches!(kind, K::Or), first.line, first.col));
             return Ok(it);
         }
         let mut n = self.mk_t(&first, E::Op(kind, items));

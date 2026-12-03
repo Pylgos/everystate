@@ -574,6 +574,9 @@ pub struct Evaluator {
     pub cur: RefCell<StateRef>,         // current state (unprimed variables)
     pub nxt: RefCell<Option<StateRef>>, // next state (primed variables); may be partial during enumeration
     pub init_mode: Cell<bool>,          // enumerating initial states: `cur` is partial and mutable
+    /// initial states: how often a conjunct did not hold in a state with every variable assigned
+    /// (TLC's coverage report counts these; `Checker::each_init` reads it)
+    pub init_unsat: Cell<u64>,
     pub prime_depth: Cell<u32>,
     pub st_touch: Cell<u64>,
     /// A pair of complete states that stays as it is while a predicate on the step is evaluated (see
@@ -635,6 +638,7 @@ impl Evaluator {
             cur: RefCell::new(StateData::blank(0)),
             nxt: RefCell::new(None),
             init_mode: Cell::new(false),
+            init_unsat: Cell::new(0),
             prime_depth: Cell::new(0),
             st_touch: Cell::new(0),
             pair: Cell::new((0, 0, 0)),
@@ -852,6 +856,18 @@ impl Evaluator {
         }
     }
     /// The binding of a local name as a value (LET definitions become thunks / closures).
+    /// The LET definition that a local name stands for, if it is one.
+    pub fn let_def(&self, ctx: &C, name: Name) -> Option<&'static DefNode> {
+        match self.lookup(ctx, name).ok()? {
+            Looked::LetOp(d, _) => Some(d),
+            Looked::LetLazy(node, _) => match &node.val {
+                Bind::LetLazy { d, .. } => Some(*d),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn lookup_value(&self, ctx: &C, name: Name, n: Option<N>) -> R<Value> {
         Ok(match self.lookup(ctx, name)? {
             Looked::Val(v) => v,
@@ -2934,6 +2950,9 @@ impl Evaluator {
         if self.n_assigned.get() == self.nvars.get() as i64 && !e.is_k(K::Cdot) {
             if self.eval_bool(e, ctx)? {
                 return k();
+            }
+            if self.init_mode.get() {
+                self.init_unsat.set(self.init_unsat.get() + 1);
             }
             return Ok(());
         }
