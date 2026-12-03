@@ -5,7 +5,7 @@ use crate::intern::*;
 use crate::model::*;
 use crate::value::*;
 use std::cmp::Ordering;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -90,6 +90,49 @@ pub struct CheckOptions {
     /// Where the states are kept; None = in memory. With a store the search runs on one worker, on
     /// values and without the step cache (see `Checker::ext`).
     pub store: Option<Box<dyn crate::store::StateStore>>,
+    /// count the states each action generates and finds (`-coverage`; `Checker::coverage`)
+    pub coverage: bool,
+}
+
+/// What `-coverage` counts during a search (`Checker::cover`). The states an action found are not
+/// here: they are counted at the end, from `Checker::act`.
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// per action: the successors it generated
+    pub(crate) generated: Vec<u64>,
+    /// per initial predicate: the states it gave, and the complete states it did not hold for
+    init: Vec<[u64; 2]>,
+    /// The actions of the successors of the state the sequential search expanded last, and the
+    /// number of states generated before them. They are counted when the next state is expanded or
+    /// at the end, as many as the search got to, so that the loop over the successors pays nothing.
+    last: Vec<u32>,
+    before: u64,
+}
+impl Tally {
+    /// Counts the successors of the state expanded last; `generated` is the search's count now.
+    fn settle(&mut self, generated: u64) {
+        let n = ((generated - self.before) as usize).min(self.last.len());
+        for &a in &self.last[..n] {
+            self.generated[a as usize] += 1;
+        }
+        self.last.clear();
+    }
+    /// The actions of the successors generated for one state (the merge of the parallel search).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn count(&mut self, acts: &[u32]) {
+        for &a in acts {
+            self.generated[a as usize] += 1;
+        }
+    }
+}
+/// One line of TLC's coverage report: an initial predicate or an action, with its two counts.
+pub struct CoverLine {
+    pub label: String,
+    pub init: bool,
+    /// an action: the new states it found; an initial predicate: the states it gave
+    pub distinct: u64,
+    /// an action: the states it generated; an initial predicate: also the complete states it did not hold for
+    pub generated: u64,
 }
 
 /// How to run the search on several threads. Every worker thread builds its own copy of the model
@@ -769,6 +812,8 @@ pub struct Checker<'a> {
     pub generated: u64,
     pub init_generated: u64,
     pub init_distinct: u64,
+    /// `-coverage`: the counts per action and initial predicate; None without it
+    pub(crate) cover: Option<Box<Tally>>,
     pub head: usize,
     pub depth: u32,
     nvars: usize,
@@ -862,6 +907,7 @@ fn store_failed(e: String) -> R<()> {
 
 impl<'a> Checker<'a> {
     pub fn new(model: &'a Model, mut opts: CheckOptions) -> Checker<'a> {
+        let cover = opts.coverage.then(|| Box::new(Tally { generated: vec![0; model.actions.len()], ..Default::default() }));
         let ev = model.ev;
         let ext = opts.store.take().map(|p| Box::new(crate::store::Stored::new(p, model.vars.len())));
         let opts_record = opts.record_graph;
@@ -916,6 +962,7 @@ impl<'a> Checker<'a> {
             generated: 0,
             init_generated: 0,
             init_distinct: 0,
+            cover,
             head: 0,
             depth: 0,
             nvars: model.vars.len(),
@@ -1298,6 +1345,56 @@ impl<'a> Checker<'a> {
         r
     }
 
+    /// The lines of TLC's coverage report after a search with `CheckOptions::coverage`: the initial
+    /// predicates, then the actions in the order of where they are written, an action of TLC once
+    /// (`model::Cover`). TLC reports one action per position and leaves out a later one written at
+    /// the same position (another operator of the same INSTANCE statement); so does this.
+    pub fn coverage(&self) -> Option<Vec<CoverLine>> {
+        let c = self.cover.as_deref()?;
+        let m = self.model;
+        if m.actions.is_empty() {
+            return None;
+        }
+        let mut generated = c.generated.clone();
+        let n = ((self.generated.saturating_sub(c.before)) as usize).min(c.last.len());
+        for &a in &c.last[..n] {
+            generated[a as usize] += 1;
+        }
+        let mut found = vec![0u64; m.actions.len()];
+        for &a in &self.act {
+            if a >= 0 {
+                found[a as usize] += 1;
+            }
+        }
+        let mut lines: Vec<CoverLine> = vec![];
+        for (i, label) in m.init_labels.iter().enumerate() {
+            let [states, unsat] = c.init.get(i).copied().unwrap_or([0; 2]);
+            lines.push(CoverLine { label: label.label(), init: true, distinct: states, generated: states + unsat });
+        }
+        // TLC's actions, each with the first of ours that is part of it
+        let mut of_key: std::collections::HashMap<usize, usize> = Default::default();
+        let mut groups: Vec<(usize, u64, u64)> = vec![];
+        for (i, a) in m.actions.iter().enumerate() {
+            let g = *of_key.entry(a.cover.key).or_insert_with(|| {
+                groups.push((i, 0, 0));
+                groups.len() - 1
+            });
+            groups[g].1 += found[i];
+            groups[g].2 += generated[i];
+        }
+        // (TLC compares the modules of two positions by when it first met their names)
+        let place = |g: &(usize, u64, u64)| {
+            let at = &m.actions[g.0].cover.at;
+            (at.0 .0, at.1)
+        };
+        groups.sort_by_key(|g| (place(g), g.0));
+        groups.dedup_by_key(|g| place(g));
+        for g in &groups {
+            lines.push(CoverLine { label: m.actions[g.0].cover.label(), init: false, distinct: g.1, generated: g.2 });
+        }
+        Some(lines)
+    }
+
     fn outdegree(&self) -> Option<Outdegree> {
         // (`outdeg[d]`: how many states have `d` new successors; the figures are those of the sorted list)
         let n: u64 = self.outdeg.iter().sum();
@@ -1492,13 +1589,19 @@ impl<'a> Checker<'a> {
     /// Calls `each` with every state satisfying the initial predicate, in enumeration order (duplicates
     /// included), as soon as it is found. `each` may evaluate other predicates on other states; an error
     /// from it ends the enumeration.
-    fn each_init(ev: &Evaluator, model: &Model, nvars: usize, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
+    ///
+    /// With `tally` (`-coverage`) it counts, per initial predicate, what TLC counts: a state for the
+    /// predicate in which its last variable got a value (`done`), and for that one too a complete state
+    /// that a later conjunct does not hold for (`Evaluator::init_unsat`).
+    fn each_init(ev: &Evaluator, model: &Model, nvars: usize, tally: Option<&RefCell<Vec<[u64; 2]>>>, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
         let buf = StateData::blank(nvars);
         ev.set_state(&buf, None);
         ev.init_mode.set(true);
         ev.prime_depth.set(0);
         ev.n_assigned.set(0);
-        fn go(ev: &Evaluator, model: &Model, nvars: usize, i: usize, buf: &StateRef, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
+        ev.init_unsat.set(0);
+        #[allow(clippy::too_many_arguments)]
+        fn go(ev: &Evaluator, model: &Model, nvars: usize, i: usize, done: Option<usize>, buf: &StateRef, tally: Option<&RefCell<Vec<[u64; 2]>>>, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
             let preds = &model.inits;
             if i == preds.len() {
                 if (0..nvars).any(|k| buf.is_undef(k)) {
@@ -1515,6 +1618,9 @@ impl<'a> Checker<'a> {
                         ),
                     }));
                 }
+                if let Some(t) = tally {
+                    t.borrow_mut()[done.unwrap_or(i - 1)][0] += 1;
+                }
                 let (assigned, depth) = (ev.n_assigned.get(), ev.call_depth.get());
                 let r = each(StateData::new(buf.snapshot(nvars)));
                 // the enumeration goes on in the state it was building
@@ -1523,11 +1629,25 @@ impl<'a> Checker<'a> {
                 ev.prime_depth.set(0);
                 ev.n_assigned.set(assigned);
                 ev.call_depth.set(depth);
+                ev.init_unsat.set(0);
                 return r;
             }
-            ev.enumerate(preds[i].e, &preds[i].ctx, &mut || go(ev, model, nvars, i + 1, buf, each))
+            // (what was counted up to here belongs to the predicate that completed the state, or to this one)
+            let me = done.unwrap_or(i);
+            let note = |to: usize| {
+                if let Some(t) = tally {
+                    t.borrow_mut()[to][1] += ev.init_unsat.take();
+                }
+            };
+            let r = ev.enumerate(preds[i].e, &preds[i].ctx, &mut || {
+                note(me);
+                let done = done.or_else(|| (ev.n_assigned.get() == nvars as i64).then_some(i));
+                go(ev, model, nvars, i + 1, done, buf, tally, each)
+            });
+            note(me);
+            r
         }
-        let r = go(ev, model, nvars, 0, &buf, each);
+        let r = go(ev, model, nvars, 0, None, &buf, tally, each);
         ev.init_mode.set(false);
         r
     }
@@ -1535,7 +1655,7 @@ impl<'a> Checker<'a> {
     /// All states satisfying the initial predicate, in enumeration order (duplicates included).
     pub fn enumerate_init(&self) -> R<Vec<StateRef>> {
         let mut found: Vec<StateRef> = vec![];
-        Self::each_init(self.ev, self.model, self.nvars, &mut |s| {
+        Self::each_init(self.ev, self.model, self.nvars, None, &mut |s| {
             found.push(s);
             Ok(())
         })?;
@@ -1573,7 +1693,8 @@ impl<'a> Checker<'a> {
         let collect = false;
         let mut found: Vec<StateRef> = vec![];
         let mut stop: Option<CheckResult> = None;
-        let r = Self::each_init(self.ev, m, self.nvars, &mut |s| {
+        let tally = self.cover.is_some().then(|| RefCell::new(vec![[0u64; 2]; m.inits.len()]));
+        let r = Self::each_init(self.ev, m, self.nvars, tally.as_ref(), &mut |s| {
             if collect {
                 found.push(s);
                 return Ok(());
@@ -1586,6 +1707,9 @@ impl<'a> Checker<'a> {
             }
             Ok(())
         });
+        if let (Some(c), Some(t)) = (self.cover.as_deref_mut(), tally) {
+            c.init = t.into_inner();
+        }
         if stop.is_some() {
             return stop;
         }
@@ -2086,7 +2210,7 @@ impl<'a> Checker<'a> {
             };
             let mut found: Option<StateRef> = None;
             if j == 0 {
-                let r = Self::each_init(self.ev, m, self.nvars, &mut |s| {
+                let r = Self::each_init(self.ev, m, self.nvars, None, &mut |s| {
                     if is(None, &s)? {
                         found = Some(s);
                         return Err(Box::new(Fail::Found));
@@ -2291,6 +2415,11 @@ impl<'a> Checker<'a> {
                 };
             }
             let extra = ev.extra_generated.replace(0);
+            if let Some(c) = self.cover.as_deref_mut() {
+                c.settle(self.generated);
+                c.last.extend_from_slice(&succ_act);
+                c.before = self.generated + extra;
+            }
             self.generated += extra;
             let mut fresh = 0u32;
             if idmode && !succ_act.is_empty() {

@@ -24,6 +24,90 @@ pub struct Action {
     pub module: String,
     pub e: N,
     pub ctx: C,
+    pub cover: Cover,
+}
+/// What TLC's coverage report (`-coverage`) knows an action or an initial predicate by. TLC does not
+/// always cut the next-state relation where `split` does: an operator of an instance with substitutions
+/// is one action to it. (Nothing here is allocated: a check without `-coverage` pays for no labels.)
+#[derive(Clone, Copy)]
+pub struct Cover {
+    /// the definition it is in: its name, its left-hand side and its module; None: in no definition
+    pub def: Option<(Name, Loc, Name)>,
+    /// where TLC's action is written (module, position): the report is in this order
+    pub at: (Name, Loc),
+    /// whether it is all of the definition, not a part of it
+    pub whole: bool,
+    /// TLC's action: actions with the same key are counted together
+    pub key: usize,
+}
+impl Cover {
+    /// `<Name line ... of module M>`: the name and left-hand side of the definition, then, for a part
+    /// of the definition, where the part is, in parentheses. Without a definition, `<Action ...>` and
+    /// where it is written.
+    pub fn label(&self) -> String {
+        let (m, at) = (name_str(self.at.0), self.at.1);
+        match self.def {
+            None => format!("<Action {}>", loc_str(&at, &m)),
+            Some((n, h, hm)) if self.whole => format!("<{} {}>", n, loc_str(&h, &name_str(hm))),
+            Some((n, h, hm)) => format!("<{} {} ({} {} {} {})>", n, loc_str(&h, &name_str(hm)), at[0], at[1], at[2], at[3]),
+        }
+    }
+}
+/// The definition TLC has an action in, while `split` goes down the next-state relation.
+#[derive(Clone, Copy, Default)]
+struct InDef {
+    /// its name, its left-hand side and its module; None outside any definition (`[][x' = 1]_x`)
+    def: Option<(Name, Loc, Name)>,
+    body: Option<(Name, Loc)>,
+    /// what TLC does not take apart (an instance with substitutions, a conjunction with one item): its
+    /// key and where it is
+    held: Option<(usize, Loc, Name)>,
+}
+impl InDef {
+    /// Inside `d`. (What TLC does not take apart stays one action of the definition it is in.)
+    fn of(d: &'static Def, within: &InDef) -> InDef {
+        if within.held.is_some() {
+            return *within;
+        }
+        let m = d.module;
+        let held = d.inst.as_ref().filter(|i| !i.substs.is_empty()).map(|i| (d as *const Def as usize, i.loc, m));
+        let body = match &d.inst {
+            Some(i) => Some((m, i.loc)),
+            None => d.body.get().map(|b| (m, b.loc)),
+        };
+        InDef { def: Some((d.name, d.head, m)), body, held }
+    }
+    /// Past what stands in front of `e`. TLC goes through a label and the bullet of a disjunction with one
+    /// item, and what follows is then a part of the definition; a conjunction with one item is one action
+    /// to it, bullet included.
+    fn through(&self, e: N, module: &str) -> InDef {
+        let mut w = *self;
+        if w.held.is_some() || e.wraps.is_empty() {
+            return w;
+        }
+        let m = name(module);
+        let mut whole = w.body == Some((m, e.loc));
+        w.body = None;
+        for x in &e.wraps {
+            if let Wrap::Bullet(false, line, col) = x {
+                let loc = [*line, *col, e.loc[2], e.loc[3]];
+                w.held = Some((e as *const Node as usize, loc, m));
+                if whole {
+                    w.body = Some((m, loc));
+                }
+                break;
+            }
+            whole = false;
+        }
+        w
+    }
+    fn cover(&self, e: N, module: &str) -> Cover {
+        let (key, at) = match self.held {
+            Some((k, loc, m)) => (k, (m, loc)),
+            None => (e as *const Node as usize, (name(module), e.loc)),
+        };
+        Cover { def: self.def, at, whole: self.body == Some(at), key }
+    }
 }
 pub struct PostCond {
     pub possible: bool,
@@ -41,6 +125,8 @@ pub struct Model {
     pub ev: &'static Evaluator,
     pub vars: Vec<&'static Decl>,
     pub inits: Vec<Pred>,
+    /// what TLC's coverage report calls each of `inits`
+    pub init_labels: Vec<Cover>,
     pub actions: Vec<Action>,
     pub invariants: Vec<Pred>,
     pub implied_inits: Vec<Pred>,
@@ -94,6 +180,7 @@ fn mk_app(nm: &str, sym: Sym) -> N {
 struct Builder {
     ev: &'static Evaluator,
     inits: Vec<Pred>,
+    init_labels: Vec<Cover>,
     actions: Vec<Action>,
     invariants: Vec<Pred>,
     implied_inits: Vec<Pred>,
@@ -103,11 +190,25 @@ struct Builder {
     /// the PROPERTY entry being taken apart: what TLC calls each of its temporal parts
     prop: String,
     next_pred: Option<(N, C, String)>,
+    next_subs: Subs,
 }
 
 fn is_tla(e: &Fail) -> bool {
     matches!(e, Fail::Tla(_))
 }
+
+/// An initial predicate in no definition, to TLC's coverage report: where it is written, or the instance
+/// statement the specification came through (`subs`).
+fn unnamed(e: N, subs: &Subs) -> Cover {
+    let at = match subs {
+        Some((loc, m)) => (*m, *loc),
+        None => (e.module.get().unwrap_or_else(|| name("")), e.loc),
+    };
+    Cover { def: None, at, whole: false, key: 0 }
+}
+/// The outermost instance with substitutions that the specification is an operator of: TLC keeps what
+/// is inside under the INSTANCE statement (its position, the module it is in).
+type Subs = Option<(Loc, Name)>;
 
 fn app_parts(e: N) -> Option<(Name, &'static [Node], Res)> {
     match &e.e {
@@ -121,24 +222,33 @@ impl Builder {
         expr_level(self.ev, e, ctx)
     }
 
-    fn process_spec(&mut self, e: N, ctx: &C, nm: &str) -> R<()> {
+    fn process_spec(&mut self, e: N, ctx: &C, nm: &str, subs: &Subs) -> R<()> {
         let ev = self.ev;
         match &e.e {
-            E::Let { defs, body } => return self.process_spec(body, &ev.bind_let(defs, ctx), nm),
+            E::Let { defs, body } => return self.process_spec(body, &ev.bind_let(defs, ctx), nm, subs),
             E::App { .. } => {
                 if let Some((b, c)) = ev.expand_app(e, ctx)? {
                     let (an, args, r) = app_parts(e).unwrap();
                     let nm2 = if args.is_empty() && !matches!(r, Res::Local) { an.to_string() } else { nm.to_string() };
                     if self.lvl(b, &c) <= 1 {
+                        self.init_labels.push(match (r, subs) {
+                            (Res::Def(d), None) if args.is_empty() => Cover { def: Some((an, d.head, d.module)), at: (d.module, d.loc), whole: true, key: 0 },
+                            (Res::Def(d), Some((at, m))) if args.is_empty() => Cover { def: Some((an, d.head, d.module)), at: (*m, *at), whole: false, key: 0 },
+                            _ => unnamed(e, subs),
+                        });
                         self.inits.push(Pred { name: nm2, e: b, ctx: c });
                         return Ok(());
                     }
-                    return self.process_spec(b, &c, &nm2);
+                    let inst = match r {
+                        Res::Def(d) => d.resolved().inst.as_ref().filter(|i| !i.substs.is_empty()).map(|i| (i.loc, d.resolved().module)),
+                        _ => None,
+                    };
+                    return self.process_spec(b, &c, &nm2, &subs.clone().or(inst));
                 }
             }
             E::Op(K::And, a) => {
                 for c in a {
-                    self.process_spec(c, ctx, nm)?;
+                    self.process_spec(c, ctx, nm, subs)?;
                 }
                 return Ok(());
             }
@@ -149,6 +259,7 @@ impl Builder {
                         return config_err("TLC cannot handle a specification with more than one next-state relation ([][Next]_v conjunct).".into());
                     }
                     self.next_pred = Some((&ba[0], ctx.clone(), String::new()));
+                    self.next_subs = subs.clone();
                     return Ok(());
                 }
                 if self.lvl(arg, ctx) <= 1 {
@@ -164,6 +275,7 @@ impl Builder {
         }
         let l = self.lvl(e, ctx);
         if l <= 1 {
+            self.init_labels.push(unnamed(e, subs));
             self.inits.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
         } else if l == 3 {
             self.fairness.push(Pred { name: nm.to_string(), e, ctx: ctx.clone() });
@@ -188,10 +300,11 @@ impl Builder {
         (format!("({})", vals.join(",")), pairs)
     }
 
-    fn split(&mut self, e: N, ctx: &C, nm: &str, def: Option<&'static Def>, module: &str) -> R<()> {
+    fn split(&mut self, e: N, ctx: &C, nm: &str, def: Option<&'static Def>, module: &str, within: &InDef) -> R<()> {
         let ev = self.ev;
+        let within = &within.through(e, module);
         match &e.e {
-            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module),
+            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module, within),
             E::App { .. } => {
                 let (an, args, r) = app_parts(e).unwrap();
                 if let Res::Def(rd) = r {
@@ -204,7 +317,7 @@ impl Builder {
                                     while let Some(inst) = &orig.inst {
                                         orig = inst.orig;
                                     }
-                                    self.split(b, &c, &an.to_string(), Some(orig), &orig.module.to_string())?;
+                                    self.split(b, &c, &an.to_string(), Some(orig), &orig.module.to_string(), &InDef::of(d, within))?;
                                     return Ok(true);
                                 }
                                 Ok(false)
@@ -216,7 +329,9 @@ impl Builder {
                                 Err(x) => return Err(x),
                             }
                         }
-                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone() });
+                        // (to TLC this is a part of the definition it is written in, named after the operator applied)
+                        let cover = if within.held.is_some() { within.cover(e, module) } else { InDef { body: None, ..InDef::of(rd, within) }.cover(e, module) };
+                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
                         return Ok(());
                     }
                 }
@@ -230,7 +345,7 @@ impl Builder {
                     })?;
                     if !ctxs.is_empty() {
                         for c in &ctxs {
-                            self.split(body, c, nm, def, module)?;
+                            self.split(body, c, nm, def, module, within)?;
                         }
                         return Ok(true);
                     }
@@ -245,14 +360,40 @@ impl Builder {
             }
             E::Op(K::Or, a) => {
                 for d in a {
-                    self.split(d, ctx, nm, def, module)?;
+                    self.split(d, ctx, nm, def, module, within)?;
                 }
                 return Ok(());
             }
             _ => {}
         }
         let (params, param_vals) = self.param_str(def, ctx);
-        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone() });
+        // An operator of a LET is a definition to TLC, which names the action after it and takes it
+        // apart when its arguments are constants.
+        // So is the definition a constant operator is replaced by (`Op <- MyOp`).
+        let replaced = match app_parts(e) {
+            Some((_, args, Res::Decl(dc))) if within.held.is_none() => dc.subst.get().map(|d| (d, args)),
+            _ => None,
+        };
+        let cover = match app_parts(e).filter(|x| matches!(x.2, Res::Local)).and_then(|(an, args, _)| Some((ev.let_def(ctx, an)?, args))) {
+            _ if replaced.is_some() => {
+                let (d, args) = replaced.unwrap();
+                match d.body.get() {
+                    Some(b) if args.iter().all(|a| self.lvl(a, ctx) == 0) => InDef::of(d, within).cover(b, &d.module.to_string()),
+                    _ => InDef { body: None, ..InDef::of(d, within) }.cover(e, module),
+                }
+            }
+            Some((d, args)) if within.held.is_none() => {
+                let m = name(module);
+                let def = Some((d.name, d.head, m));
+                if args.iter().all(|a| self.lvl(a, ctx) == 0) {
+                    InDef { def, body: Some((m, d.body.loc)), held: None }.cover(&d.body, module)
+                } else {
+                    InDef { def, body: None, held: None }.cover(e, module)
+                }
+            }
+            _ => within.cover(e, module),
+        };
+        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
         Ok(())
     }
 
@@ -370,6 +511,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
             ev,
             vars: vec![],
             inits: vec![],
+            init_labels: vec![],
             actions: vec![],
             invariants: vec![],
             implied_inits: vec![],
@@ -550,7 +692,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
         }
     }
 
-    let mut b = Builder { ev, inits: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], prop: String::new(), next_pred: None };
+    let mut b = Builder { ev, inits: vec![], init_labels: vec![], actions: vec![], invariants: vec![], implied_inits: vec![], implied_actions: vec![], fairness: vec![], live_props: vec![], prop: String::new(), next_pred: None, next_subs: None };
     let mut constraints = vec![];
     let mut action_constraints = vec![];
     let mut postconditions = vec![];
@@ -630,10 +772,14 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
             return config_err("The configuration file cannot specify both INIT/NEXT and SPECIFICATION fields.".into());
         }
         let d = get_def(spec, "specification")?;
-        b.process_spec(mk_app(spec, d), &None, spec)?;
+        b.process_spec(mk_app(spec, d), &None, spec, &None)?;
     } else {
         if let Some(i) = &cfg.init {
             let d = get_def(i, "initial predicate")?;
+            b.init_labels.push(match d {
+                Sym::Def(dd) => Cover { def: Some((name(i), dd.head, dd.module)), at: (dd.module, dd.loc), whole: true, key: 0 },
+                Sym::Decl(dd) => Cover { def: None, at: (dd.module, [0; 4]), whole: false, key: 0 },
+            });
             b.inits.push(Pred { name: i.clone(), e: mk_app(i, d), ctx: None });
         }
         if let Some(nx) = &cfg.next {
@@ -644,6 +790,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
     // a specification without variables has no behaviours to explore: TLC only checks the assumptions
     if vars.is_empty() {
         b.inits.clear();
+        b.init_labels.clear();
         b.next_pred = None;
     }
     let no_behavior = (cfg.spec.is_none() && cfg.init.is_none() && cfg.next.is_none()) || vars.is_empty();
@@ -657,7 +804,8 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
     // ---- split Next into actions ----
     if let Some((e, ctx, nm)) = b.next_pred.take() {
         let nm = if nm.is_empty() { "Action".to_string() } else { nm };
-        b.split(e, &ctx, &nm, None, root_name)?;
+        let held = b.next_subs.take().map(|(loc, m)| (e as *const Node as usize, loc, m));
+        b.split(e, &ctx, &nm, None, root_name, &InDef { held, ..InDef::default() })?;
     }
 
     // ---- properties ----
@@ -747,6 +895,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
         ev,
         vars,
         inits: b.inits,
+        init_labels: b.init_labels,
         actions: b.actions,
         invariants: b.invariants,
         implied_inits: b.implied_inits,

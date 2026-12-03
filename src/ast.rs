@@ -83,10 +83,11 @@ pub enum SelK {
 }
 
 /// What stands in front of an expression without being a node of its own: a label `lab(x, y)::` or the bullet of a
-/// junction list with one item. Only subexpression selectors look at them.
+/// junction list with one item (whether it is `\/`, and where it is). Only subexpression selectors and the
+/// coverage report look at them.
 pub enum Wrap {
     Label(Name, Vec<Name>),
-    Bullet,
+    Bullet(bool, u32, u32),
 }
 
 pub struct DefNode {
@@ -95,6 +96,8 @@ pub struct DefNode {
     pub body: Node,
     pub local: bool,
     pub loc: Loc,
+    /// the left-hand side: the name with its parameters (what TLC's coverage report names an action by)
+    pub head: Loc,
     /// LET definitions: modules::let_closed (-1 not computed) and the value of a closed constant one
     pub closed: Cell<i8>,
     pub cval: std::cell::RefCell<Option<crate::value::Value>>,
@@ -116,6 +119,8 @@ pub struct InstNode {
     pub name: Option<Name>,
     pub params: Vec<Param>,
     pub loc: Loc,
+    /// the left-hand side of `I(x) == INSTANCE ...`; the whole statement when it has no name
+    pub head: Loc,
     // filled in by name resolution when the instance appears in a LET
     pub inst_defs: OnceCell<Vec<&'static Def>>,
     pub inst_substs: OnceCell<Rc<Vec<InstSubst>>>,
