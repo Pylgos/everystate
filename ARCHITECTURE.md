@@ -102,7 +102,7 @@ the string table and the settings as well as for the memory.
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
 | `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, CBOR, SVG, GraphViz, graphs, ...), in Rust, with TLC's FP64 fingerprint of a value for `DotDiGraph` (`Fp64`; the polynomial is that of `-fp`, `FP_INDEX`). Host access goes through `ev.host`. |
 | `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces, the recorded state graph (`Steps`). |
-| `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. |
+| `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. A string is written as a code, its number among the strings written so far in the process (`put_str`): its id is a place among all the tokens TLC interns and would take two or three bytes. |
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |
 | `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
 | `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
@@ -556,8 +556,8 @@ instead, and the result is the same: verdict, counts, depth, counterexample.
 - **Failures.** The provider's first failure ends the search with "The state store failed: ..." and
   no trace, and nothing more is asked of it. A failure while a trace or a temporal property reads a
   state ends the process (`store::fatal`).
-- **Scope.** The database is the working storage of one run: records hold ids of this process's string
-  table, and a check empties the table when it starts. Continuing a run from its database and a
+- **Scope.** The database is the working storage of one run: records hold codes for ids of this process's
+  string table (`codec::put_str`), and a check empties the table when it starts. Continuing a run from its database and a
   fingerprint set outside memory are not implemented.
 
 ## Liveness checking

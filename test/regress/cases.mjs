@@ -220,7 +220,8 @@ Next == x < 3 /\\ x' = x + 1`) })),
   // the order of strings: TLC has seen those that are tokens of a module it read (its standard modules too,
   // and _TLCTrace always) before the others, and CHOOSE takes the first; the number of states says which
   ...[['a-standard-module', 'Naturals, Sequences', '"zz", "seq", "val", "b", "a"'], ['no-module-named', 'Naturals', '"zz", "level", "out", "d", "e"'],
-    ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]    .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
+    ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]
+    .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
   { name: 'issue63-many-combinations', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y") },
   { name: 'issue63-many-combinations-quiet', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0", 'x') },
   { name: 'issue63-many-combinations-violated', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y /\\ ~(x = 39 /\\ y = 37 /\\ x' = 40)") },

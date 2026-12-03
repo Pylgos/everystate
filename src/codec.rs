@@ -2,15 +2,17 @@
 //! store keeps them (`store.rs`).
 //!
 //! A state is its variables in order, each as the length of its encoding and the encoding. Strings and
-//! model values are written as their ids in the process-wide string table (`intern`), so the bytes mean
-//! something only together with that table. Operators, lazy functions and sets defined by a predicate
-//! have no encoding (`ser_value` returns false).
+//! model values are written as codes that stand for their ids in the process-wide string table
+//! (`intern`, `put_str`), so the bytes mean something only in this process. Operators, lazy functions
+//! and sets defined by a predicate have no encoding (`ser_value` returns false).
 use crate::eval::{StateData, StateRef};
 use crate::intern::*;
 use crate::value::*;
 use std::collections::HashMap;
+use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hasher as StdHasher};
 use std::rc::Rc;
+use std::sync::Mutex;
 
 pub(crate) const T_FALSE: u8 = 0;
 pub(crate) const T_TRUE: u8 = 1;
@@ -67,6 +69,80 @@ pub(crate) fn get_i(b: &[u8], pos: &mut usize) -> i64 {
     ((u >> 1) as i64) ^ -((u & 1) as i64)
 }
 
+/// The codes of strings: a string or model value is written as its number among those written so far
+/// in this process, not as its id. An id is a place among everything TLC interns, the tokens of every
+/// module included (`tlcstrings`), and so takes two bytes or three; the strings that states hold are
+/// few, and a code is one byte for the first 128 of them.
+#[derive(Default)]
+struct Codes {
+    /// by code: the id
+    ids: Vec<u32>,
+    /// by id: the code + 1, 0 for none yet
+    of: Vec<u32>,
+}
+/// The codes given so far: the same for every thread, as an encoding is read by another thread than
+/// wrote it. Each thread keeps what it has seen of them (`MY_CODES`) and comes here once per string.
+static CODES: Mutex<Codes> = Mutex::new(Codes { ids: Vec::new(), of: Vec::new() });
+thread_local! {
+    static MY_CODES: RefCell<Codes> = const { RefCell::new(Codes { ids: Vec::new(), of: Vec::new() }) };
+}
+impl Codes {
+    fn note(&mut self, id: u32, code: u32) {
+        let i = id as usize;
+        if i >= self.of.len() {
+            self.of.resize(i + 1, 0);
+        }
+        self.of[i] = code + 1;
+    }
+}
+#[inline]
+fn put_str(out: &mut Vec<u8>, s: StrId) {
+    let c = MY_CODES.with(|m| m.borrow().of.get(s.0 as usize).copied().unwrap_or(0));
+    put_u(out, if c != 0 { c - 1 } else { new_code(s.0) } as u64);
+}
+#[cold]
+fn new_code(id: u32) -> u32 {
+    // (a string only this worker has, with an id of its own: it is its own code, above all the others)
+    if id >= PROVISIONAL {
+        return id;
+    }
+    let code = {
+        let mut g = CODES.lock().unwrap_or_else(|e| e.into_inner());
+        match g.of.get(id as usize) {
+            Some(&c) if c != 0 => c - 1,
+            _ => {
+                let c = g.ids.len() as u32;
+                g.ids.push(id);
+                g.note(id, c);
+                c
+            }
+        }
+    };
+    MY_CODES.with(|m| m.borrow_mut().note(id, code));
+    code
+}
+#[inline]
+fn get_str(b: &[u8], pos: &mut usize) -> StrId {
+    let c = get_u(b, pos) as u32;
+    match MY_CODES.with(|m| m.borrow().ids.get(c as usize).copied()) {
+        Some(id) => StrId(id),
+        None => StrId(code_id(c)),
+    }
+}
+#[cold]
+fn code_id(c: u32) -> u32 {
+    if c >= PROVISIONAL {
+        return c;
+    }
+    let g = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    MY_CODES.with(|m| {
+        let mut m = m.borrow_mut();
+        let n = m.ids.len();
+        m.ids.extend_from_slice(&g.ids[n..]);
+    });
+    g.ids[c as usize]
+}
+
 /// Appends `v`; false when the value has no serialized form (an operator, a lazy function, a set
 /// defined by a predicate), in which case `out` is left with a partial encoding.
 pub(crate) fn ser_value(v: &Value, out: &mut Vec<u8>) -> bool {
@@ -78,11 +154,11 @@ pub(crate) fn ser_value(v: &Value, out: &mut Vec<u8>) -> bool {
         }
         Value::Str(s) => {
             out.push(T_STR);
-            put_u(out, s.0 as u64);
+            put_str(out, *s);
         }
         Value::Model(s) => {
             out.push(T_MODEL);
-            put_u(out, s.0 as u64);
+            put_str(out, *s);
         }
         Value::Tuple(t) => {
             out.push(T_TUPLE);
@@ -97,7 +173,7 @@ pub(crate) fn ser_value(v: &Value, out: &mut Vec<u8>) -> bool {
             out.push(T_RECORD);
             put_u(out, r.names.len() as u64);
             for n in r.names.iter() {
-                put_u(out, n.0 as u64);
+                put_str(out, *n);
             }
             for x in &r.vals {
                 if !ser_value(x, out) {
@@ -156,7 +232,7 @@ pub(crate) fn ser_set(s: &SetV, out: &mut Vec<u8>) -> bool {
             out.push(T_RECSET);
             put_u(out, names.len() as u64);
             for n in names.iter() {
-                put_u(out, n.0 as u64);
+                put_str(out, *n);
             }
             all(sets, out)
         }
@@ -332,7 +408,7 @@ impl De {
     fn names(&mut self, b: &[u8], pos: &mut usize, n: usize) -> Rc<Vec<StrId>> {
         self.scratch.clear();
         for _ in 0..n {
-            self.scratch.push(StrId(get_u(b, pos) as u32));
+            self.scratch.push(get_str(b, pos));
         }
         if let Some(r) = self.names.get(&self.scratch[..]) {
             return r.clone();
@@ -362,8 +438,8 @@ impl De {
             T_FALSE => Value::Bool(false),
             T_TRUE => Value::Bool(true),
             T_INT => Value::Int(get_i(b, pos)),
-            T_STR => Value::Str(StrId(get_u(b, pos) as u32)),
-            T_MODEL => Value::Model(StrId(get_u(b, pos) as u32)),
+            T_STR => Value::Str(get_str(b, pos)),
+            T_MODEL => Value::Model(get_str(b, pos)),
             T_TUPLE => {
                 let n = get_u(b, pos) as usize;
                 if n == 0 {
@@ -474,5 +550,40 @@ impl De {
         }
         debug_assert_eq!(pos, b.len());
         StateData::new(vals)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A string far up the table is written in one byte, and another thread reads it as the same string.
+    #[test]
+    fn strings_are_short_codes_in_every_thread() {
+        for i in 0..5000 {
+            str_id(&format!("codec-filler-{i}"));
+        }
+        let (s, m) = (str_id("codec-test-string"), str_id("codec-test-model-value"));
+        assert!(s.0 >= 5000);
+        let write = move || {
+            let mut b = vec![];
+            assert!(ser_value(&Value::Tuple(TupleV::rc(vec![Value::Str(s), Value::Model(m), Value::Str(s)])), &mut b));
+            b
+        };
+        // what was written, as the ids of a string, a model value and a string
+        let read = move |b: &[u8]| match De::default().value(b, &mut 0) {
+            Value::Tuple(t) => match &t[..] {
+                [Value::Str(x), Value::Model(y), Value::Str(z)] => Some((x.0, y.0, z.0)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let b = write();
+        // (the tuple's tag and length, then a tag and a code three times)
+        assert_eq!(b.len(), 2 + 3 * 2);
+        assert_eq!(read(&b), Some((s.0, m.0, s.0)));
+        let there = b.clone();
+        assert_eq!(std::thread::spawn(move || read(&there)).join().unwrap(), Some((s.0, m.0, s.0)));
+        assert_eq!(std::thread::spawn(write).join().unwrap(), b);
     }
 }

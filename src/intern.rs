@@ -84,7 +84,7 @@ impl Drop for InConst {
 }
 
 /// Ids from here on are private to one worker thread: a string that worker made and the table does not have.
-const PROVISIONAL: u32 = 0x4000_0000;
+pub(crate) const PROVISIONAL: u32 = 0x4000_0000;
 
 #[derive(Default)]
 struct StrCache {
