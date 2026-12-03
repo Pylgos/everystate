@@ -1,0 +1,306 @@
+{
+  "A.con": { "exit": 0, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module A>: 3:6",
+      "<Inc line 5, col 1 to line 5, col 3 of module A>: 1:6",
+      "<Dec line 6, col 1 to line 6, col 3 of module A>: 3:6"
+    ] },
+  "A.inv": { "exit": 12, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module A>: 6:12",
+      "<Inc line 5, col 1 to line 5, col 3 of module A>: 1:5",
+      "<Dec line 6, col 1 to line 6, col 3 of module A>: 2:2"
+    ] },
+  "A.inv7": { "exit": 12, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module A>: 9:18",
+      "<Inc line 5, col 1 to line 5, col 3 of module A>: 2:10",
+      "<Dec line 6, col 1 to line 6, col 3 of module A>: 5:5"
+    ] },
+  "A.plain": { "exit": 0, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module A>: 3:6",
+      "<Inc line 5, col 1 to line 5, col 3 of module A>: 5:18",
+      "<Dec line 6, col 1 to line 6, col 3 of module A>: 12:18"
+    ] },
+  "B.s1": { "exit": 75, "lines": [
+      "<Init line 25, col 1 to line 25, col 4 of module B>: 2:2",
+      "<Un line 3, col 1 to line 3, col 24 of module B>: 0:0",
+      "<J!Un line 4, col 1 to line 4, col 4 of module B>: 0:0",
+      "<A line 5, col 1 to line 5, col 4 of module B>: 6:18",
+      "<Sub line 8, col 1 to line 8, col 3 of module B (10 32 10 46)>: 0:2",
+      "<W line 12, col 11 to line 12, col 14 of module B>: 2:4",
+      "<W line 12, col 11 to line 12, col 14 of module B (13 13 13 16)>: 0:2",
+      "<St line 7, col 1 to line 7, col 5 of module B (17 12 17 16)>: 0:2",
+      "<Next line 16, col 1 to line 16, col 4 of module B (24 12 24 54)>: 0:0",
+      "<Ext line 4, col 1 to line 4, col 3 of module BExt (4 11 4 25)>: 0:0",
+      "<Ext line 4, col 1 to line 4, col 3 of module BExt (5 11 5 25)>: 0:0"
+    ] },
+  "B.s2": { "exit": 0, "lines": [
+      "<Action line 27, col 10 to line 27, col 21 of module B>: 2:2",
+      "<Action line 27, col 26 to line 27, col 30 of module B>: 0:0",
+      "<A line 5, col 1 to line 5, col 4 of module B>: 4:8",
+      "<Action line 27, col 64 to line 27, col 69 of module B>: 0:12"
+    ] },
+  "B.s3": { "exit": 11, "lines": [
+      "<Action line 28, col 11 to line 28, col 24 of module B>: 6:6",
+      "<A line 5, col 1 to line 5, col 4 of module B>: 5:18",
+      "<Sub line 8, col 1 to line 8, col 3 of module B (10 32 10 46)>: 0:4"
+    ] },
+  "B.s4": { "exit": 11, "lines": [
+      "<Init line 25, col 1 to line 25, col 4 of module B>: 3:3",
+      "<A line 5, col 1 to line 5, col 4 of module B>: 6:20",
+      "<Sub line 8, col 1 to line 8, col 3 of module B (10 32 10 46)>: 0:4"
+    ] },
+  "C.a": { "exit": 12, "lines": [
+      "<Init line 9, col 1 to line 9, col 4 of module C>: 3:3",
+      "<Un line 5, col 1 to line 5, col 24 of module C>: 1:3",
+      "<I!Up line 6, col 1 to line 6, col 1 of module C>: 1:3",
+      "<P!Par line 7, col 1 to line 7, col 4 of module C>: 2:6",
+      "<N!Go line 8, col 1 to line 8, col 1 of module C (15 12 15 22)>: 1:3",
+      "<N!Two line 8, col 1 to line 8, col 1 of module C (16 12 16 23)>: 0:0",
+      "<N!Two line 8, col 1 to line 8, col 1 of module C (17 32 17 43)>: 0:6"
+    ] },
+  "C.b": { "exit": 0, "lines": [
+      "<Init line 9, col 1 to line 9, col 4 of module C>: 1:1",
+      "<Un line 5, col 1 to line 5, col 24 of module C>: 1:1",
+      "<I!Up line 6, col 1 to line 6, col 1 of module C>: 1:1",
+      "<P!Par line 7, col 1 to line 7, col 4 of module C>: 2:2",
+      "<N!Go line 8, col 1 to line 8, col 1 of module C (15 12 15 22)>: 1:1",
+      "<N!Two line 8, col 1 to line 8, col 1 of module C (16 12 16 23)>: 0:0",
+      "<N!Two line 8, col 1 to line 8, col 1 of module C (17 32 17 43)>: 0:8"
+    ] },
+  "Cov": { "exit": 0, "lines": [
+      "<Init line 5, col 1 to line 5, col 4 of module Cov>: 2:2",
+      "<I!Reset line 4, col 1 to line 4, col 1 of module Cov>: 0:2",
+      "<Inc line 7, col 1 to line 7, col 6 of module Cov>: 3:12",
+      "<Flip line 8, col 1 to line 8, col 4 of module Cov (8 27 8 42)>: 5:10",
+      "<Never line 9, col 1 to line 9, col 5 of module Cov>: 0:0",
+      "<Two line 10, col 1 to line 10, col 3 of module Cov (10 11 10 35)>: 0:2",
+      "<Two line 10, col 1 to line 10, col 3 of module Cov (11 11 11 35)>: 0:2",
+      "<Emp line 12, col 1 to line 12, col 3 of module Cov>: 0:0",
+      "<Next line 13, col 1 to line 13, col 4 of module Cov (19 13 19 41)>: 0:2"
+    ] },
+  "D.I5": { "exit": 0, "lines": [
+      "<I5 line 14, col 1 to line 14, col 2 of module D>: 5:10",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:4"
+    ] },
+  "D.I6": { "exit": 0, "lines": [
+      "<I6 line 16, col 1 to line 16, col 2 of module D>: 2:2",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:2"
+    ] },
+  "D.I7": { "exit": 0, "lines": [
+      "<I7 line 17, col 1 to line 17, col 2 of module D>: 1:2",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:1"
+    ] },
+  "D.S1": { "exit": 0, "lines": [
+      "<Action line 10, col 7 to line 10, col 18 of module D>: 0:0",
+      "<Action line 10, col 23 to line 10, col 34 of module D>: 0:0",
+      "<Action line 10, col 39 to line 10, col 50 of module D>: 8:8",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:8"
+    ] },
+  "D.S2": { "exit": 0, "lines": [
+      "<IA line 6, col 1 to line 6, col 2 of module D>: 0:0",
+      "<IB line 7, col 1 to line 7, col 2 of module D>: 0:0",
+      "<IC line 8, col 1 to line 8, col 2 of module D>: 4:8",
+      "<ID line 9, col 1 to line 9, col 2 of module D>: 0:0",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:4"
+    ] },
+  "D.S3": { "exit": 0, "lines": [
+      "<Action line 12, col 7 to line 12, col 18 of module D>: 0:0",
+      "<Action line 12, col 23 to line 12, col 34 of module D>: 0:0",
+      "<Action line 12, col 39 to line 12, col 50 of module D>: 4:8",
+      "<Action line 12, col 55 to line 12, col 67 of module D>: 0:0",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:4"
+    ] },
+  "D.S4": { "exit": 0, "lines": [
+      "<IA line 6, col 1 to line 6, col 2 of module D>: 0:0",
+      "<IB line 7, col 1 to line 7, col 2 of module D>: 0:0",
+      "<IC line 8, col 1 to line 8, col 2 of module D>: 4:8",
+      "<ID line 9, col 1 to line 9, col 2 of module D>: 0:0",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:4"
+    ] },
+  "D.S8": { "exit": 0, "lines": [
+      "<I6 line 16, col 1 to line 16, col 2 of module D>: 2:2",
+      "<Action line 18, col 13 to line 18, col 17 of module D>: 0:0",
+      "<Next line 5, col 1 to line 5, col 4 of module D>: 0:2"
+    ] },
+  "E.first": { "exit": 75, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module E>: 6:6",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 3:5",
+      "<F line 6, col 1 to line 6, col 1 of module E>: 0:3",
+      "<Bad line 7, col 1 to line 7, col 3 of module E>: 0:0"
+    ] },
+  "E.firstd": { "exit": 75, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module E>: 4:4",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 3:4",
+      "<F line 6, col 1 to line 6, col 1 of module E>: 0:3",
+      "<Bad line 7, col 1 to line 7, col 3 of module E>: 0:0"
+    ] },
+  "E.half": { "exit": 75, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module E>: 4:4",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 4:6",
+      "<F line 6, col 1 to line 6, col 1 of module E>: 0:5",
+      "<Half line 8, col 1 to line 8, col 4 of module E>: 0:2"
+    ] },
+  "E.initcon": { "exit": 75, "lines": [
+      "<Init3 line 15, col 1 to line 15, col 5 of module E>: 6:6",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 0:0"
+    ] },
+  "E.initinv": { "exit": 75, "lines": [
+      "<Init3 line 15, col 1 to line 15, col 5 of module E>: 4:4",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 0:0"
+    ] },
+  "E.initp": { "exit": 75, "lines": [
+      "<InitP line 14, col 1 to line 14, col 5 of module E>: 2:2",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 0:0"
+    ] },
+  "E.invq": { "exit": 75, "lines": [
+      "<Q line 18, col 1 to line 18, col 1 of module E>: 2:2",
+      "<Put line 19, col 1 to line 19, col 6 of module E>: 4:7"
+    ] },
+  "E.last": { "exit": 75, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module E>: 4:4",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 4:6",
+      "<F line 6, col 1 to line 6, col 1 of module E>: 0:5",
+      "<Bad line 7, col 1 to line 7, col 3 of module E>: 0:0"
+    ] },
+  "E.loud": { "exit": 12, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module E>: 6:6",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 3:7",
+      "<NextLoud line 22, col 1 to line 22, col 8 of module E (22 19 22 45)>: 0:2"
+    ] },
+  "E.some": { "exit": 75, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module E>: 2:2",
+      "<A line 5, col 1 to line 5, col 1 of module E>: 2:3",
+      "<F line 6, col 1 to line 6, col 1 of module E>: 0:1",
+      "<Some line 9, col 1 to line 9, col 4 of module E>: 1:6"
+    ] },
+  "F.s1": { "exit": 0, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module F>: 1:1",
+      "<A line 5, col 1 to line 5, col 4 of module F>: 5:16",
+      "<B line 6, col 1 to line 6, col 4 of module F>: 10:16"
+    ] },
+  "F.s5": { "exit": 0, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module F>: 1:1",
+      "<A line 5, col 1 to line 5, col 4 of module F>: 5:16",
+      "<B line 6, col 1 to line 6, col 4 of module F>: 10:16"
+    ] },
+  "Lasso": { "exit": 13, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module Lasso>: 2:2",
+      "<Up line 5, col 1 to line 5, col 2 of module Lasso>: 2:4",
+      "<Back line 6, col 1 to line 6, col 4 of module Lasso>: 0:2"
+    ] },
+  "P.con": { "exit": 12, "lines": [
+      "<Init line 6, col 1 to line 6, col 4 of module P>: 6:6",
+      "<a line 8, col 1 to line 8, col 7 of module P>: 8:16",
+      "<b line 11, col 1 to line 11, col 7 of module P>: 5:16",
+      "<c line 14, col 1 to line 14, col 7 of module P>: 5:18",
+      "<Terminating line 18, col 1 to line 18, col 11 of module P>: 0:0"
+    ] },
+  "P.sym": { "exit": 12, "lines": [
+      "<Init line 6, col 1 to line 6, col 4 of module P>: 6:6",
+      "<a line 8, col 1 to line 8, col 7 of module P>: 9:16",
+      "<b line 11, col 1 to line 11, col 7 of module P>: 6:14",
+      "<c line 14, col 1 to line 14, col 7 of module P>: 5:26",
+      "<Terminating line 18, col 1 to line 18, col 11 of module P>: 0:0"
+    ] },
+  "P.view": { "exit": 12, "lines": [
+      "<Init line 6, col 1 to line 6, col 4 of module P>: 6:6",
+      "<a line 8, col 1 to line 8, col 7 of module P>: 5:12",
+      "<b line 11, col 1 to line 11, col 7 of module P>: 5:12",
+      "<c line 14, col 1 to line 14, col 7 of module P>: 5:22",
+      "<Terminating line 18, col 1 to line 18, col 11 of module P>: 0:0"
+    ] },
+  "V.ap": { "exit": 13, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 9:9",
+      "<A line 5, col 1 to line 5, col 1 of module V>: 1:9",
+      "<B line 6, col 1 to line 6, col 1 of module V>: 1:3",
+      "<C line 7, col 1 to line 7, col 1 of module V (7 22 7 59)>: 4:12"
+    ] },
+  "V.apseen": { "exit": 13, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 9:9",
+      "<A line 5, col 1 to line 5, col 1 of module V>: 1:9",
+      "<B line 6, col 1 to line 6, col 1 of module V>: 1:1",
+      "<C line 7, col 1 to line 7, col 1 of module V (7 22 7 59)>: 4:16",
+      "<NextS line 10, col 1 to line 10, col 5 of module V (10 26 10 50)>: 0:3"
+    ] },
+  "V.dead": { "exit": 11, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 9:9",
+      "<A line 5, col 1 to line 5, col 1 of module V>: 1:7",
+      "<B line 6, col 1 to line 6, col 1 of module V>: 1:3",
+      "<C line 7, col 1 to line 7, col 1 of module V (7 22 7 59)>: 4:12"
+    ] },
+  "V.deadd": { "exit": 11, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 9:9",
+      "<NextD line 9, col 1 to line 9, col 5 of module V (9 11 9 39)>: 0:5",
+      "<NextD line 9, col 1 to line 9, col 5 of module V (9 46 9 70)>: 1:3"
+    ] },
+  "V.inv0": { "exit": 12, "lines": [] },
+  "V.inv4": { "exit": 12, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 9:9",
+      "<A line 5, col 1 to line 5, col 1 of module V>: 1:9",
+      "<B line 6, col 1 to line 6, col 1 of module V>: 1:3",
+      "<C line 7, col 1 to line 7, col 1 of module V (7 22 7 59)>: 3:6"
+    ] },
+  "V.inve": { "exit": 76, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 3:3",
+      "<A line 5, col 1 to line 5, col 1 of module V>: 0:5",
+      "<B line 6, col 1 to line 6, col 1 of module V>: 1:3",
+      "<C line 7, col 1 to line 7, col 1 of module V (7 22 7 59)>: 2:8"
+    ] },
+  "V.nexte": { "exit": 75, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module V>: 6:6",
+      "<B line 6, col 1 to line 6, col 1 of module V>: 1:1",
+      "<NextE line 17, col 1 to line 17, col 5 of module V (17 11 17 32)>: 1:4"
+    ] },
+  "W.also": { "exit": 12, "lines": [
+      "<I0 line 10, col 1 to line 10, col 2 of module W>: 3:3",
+      "<A line 5, col 1 to line 5, col 1 of module W>: 2:6",
+      "<B line 6, col 1 to line 6, col 1 of module W>: 1:3"
+    ] },
+  "W.dead": { "exit": 11, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module W>: 4:4",
+      "<A line 5, col 1 to line 5, col 1 of module W>: 1:1",
+      "<B line 6, col 1 to line 6, col 1 of module W>: 0:0"
+    ] },
+  "Zed": { "exit": 0, "lines": [
+      "<Init line 41, col 1 to line 41, col 4 of module Zed>: 1:1",
+      "<One line 4, col 1 to line 4, col 3 of module Zed (4 11 4 40)>: 1:1",
+      "<Conj line 5, col 1 to line 5, col 4 of module Zed>: 1:1",
+      "<Paren line 6, col 1 to line 6, col 5 of module Zed (6 11 6 40)>: 1:1",
+      "<Paren line 6, col 1 to line 6, col 5 of module Zed (6 48 6 77)>: 1:1",
+      "<Inner2 line 7, col 1 to line 7, col 6 of module Zed>: 1:1",
+      "<P line 9, col 1 to line 9, col 4 of module Zed>: 1:2",
+      "<MyOp line 10, col 1 to line 10, col 7 of module Zed>: 0:1",
+      "<Dyn line 11, col 1 to line 11, col 3 of module Zed>: 0:0",
+      "<Tup line 12, col 1 to line 12, col 3 of module Zed (12 48 12 77)>: 0:0",
+      "<Nest line 13, col 1 to line 13, col 4 of module Zed (13 51 13 80)>: 0:0",
+      "<Iff line 15, col 1 to line 15, col 3 of module Zed>: 0:0",
+      "<Cas line 16, col 1 to line 16, col 3 of module Zed>: 0:0",
+      "<Lab line 18, col 1 to line 18, col 3 of module Zed (18 15 18 46)>: 0:0",
+      "<Stut line 19, col 1 to line 19, col 4 of module Zed>: 0:8",
+      "<Pr line 20, col 1 to line 20, col 5 of module Zed (37 12 37 17)>: 0:0",
+      "<MCRepl line 42, col 1 to line 42, col 6 of module Zed>: 1:1",
+      "<AbcAct line 4, col 1 to line 4, col 6 of module Abc (4 14 4 45)>: 0:0",
+      "<AbcAct line 4, col 1 to line 4, col 6 of module Abc (5 14 5 44)>: 0:0"
+    ] },
+  "Zed.empty": { "exit": 0, "lines": [
+      "<Init line 41, col 1 to line 41, col 4 of module Zed>: 1:1",
+      "<One line 4, col 1 to line 4, col 3 of module Zed (4 11 4 40)>: 1:1",
+      "<Conj line 5, col 1 to line 5, col 4 of module Zed>: 1:1",
+      "<Paren line 6, col 1 to line 6, col 5 of module Zed (6 11 6 40)>: 1:1",
+      "<Paren line 6, col 1 to line 6, col 5 of module Zed (6 48 6 77)>: 1:1",
+      "<Inner2 line 7, col 1 to line 7, col 6 of module Zed>: 1:1",
+      "<P line 9, col 1 to line 9, col 4 of module Zed>: 1:2",
+      "<MyOp line 10, col 1 to line 10, col 7 of module Zed>: 0:1",
+      "<Dyn line 11, col 1 to line 11, col 3 of module Zed>: 0:0",
+      "<Tup line 12, col 1 to line 12, col 3 of module Zed (12 48 12 77)>: 0:0",
+      "<Nest line 13, col 1 to line 13, col 4 of module Zed (13 51 13 80)>: 0:0",
+      "<Iff line 15, col 1 to line 15, col 3 of module Zed>: 0:0",
+      "<Cas line 16, col 1 to line 16, col 3 of module Zed>: 0:0",
+      "<Lab line 18, col 1 to line 18, col 3 of module Zed (18 15 18 46)>: 0:0",
+      "<Stut line 19, col 1 to line 19, col 4 of module Zed>: 0:8",
+      "<Pr line 20, col 1 to line 20, col 5 of module Zed (37 12 37 17)>: 0:0",
+      "<Next line 23, col 1 to line 23, col 4 of module Zed (40 12 40 28)>: 0:0",
+      "<MCRepl line 42, col 1 to line 42, col 6 of module Zed>: 1:1",
+      "<AbcAct line 4, col 1 to line 4, col 6 of module Abc (4 14 4 45)>: 0:0",
+      "<AbcAct line 4, col 1 to line 4, col 6 of module Abc (5 14 5 44)>: 0:0"
+    ] }
+}

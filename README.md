@@ -293,6 +293,7 @@ everystate [options] SPEC[.tla]
   -tool            TLC's machine-readable message framing
   -dump dot,actionlabels FILE   write the state graph
   -workers N|auto  search with N threads
+  -coverage N      print TLC's coverage statistics of the actions at the end of the check
   -store sqlite:FILE   keep the states in a SQLite database (a build with --features sqlite)
   -DTLA-Library=DIR[:DIR...]   more directories to look for modules in, after the spec's own
 ```
@@ -300,6 +301,17 @@ everystate [options] SPEC[.tla]
 Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error,
 151 config error. An expression that cannot be evaluated gives TLC's status for it: 75 in most places,
 255 or 14 (`Assert`) where TLC gives those.
+
+`-coverage N` (TLC: a report every N minutes and at the end) prints TLC's report once, at the end,
+where TLC prints its last one: a line for the initial predicate and one for each action,
+`<Name line 5, col 1 to line 5, col 4 of module M>: distinct:generated`, the new states the action
+found and the states it generated, with TLC's message codes under `-tool`. With `-json` the result
+has a `coverage` array of `{"label", "distinct", "generated"}` (and `"init": true` for an initial
+predicate). The figures are TLC's with any number of workers, also after a violation, where TLC
+counts the states it generates again to print the behaviour. TLC's other lines are not printed: those
+for variables, invariants, properties and constraints, and the cost of each subexpression (the
+indented lines, which TLC prints whenever it prints the report); nor is there a report with
+`-simulate`. CONFORMANCE.md has the details. A check without `-coverage` does not count anything.
 
 Environment: actions, invariants and state constraints are compiled before the search, and a cache
 of local steps reuses work between states that agree on what a step reads (a fixed-size table, 32 MB

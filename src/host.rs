@@ -54,6 +54,40 @@ impl Host for NullHost {
 
 pub type HostRef = Rc<dyn Host>;
 
+/// A host that prints nothing and is otherwise the one it wraps: for an evaluation that is made
+/// again only to count (`Checker::cover_replay`).
+pub struct Quiet(pub HostRef);
+impl Host for Quiet {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.0.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.0.append_file(path, data)
+    }
+    fn make_parent(&self, path: &str) {
+        self.0.make_parent(path)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.0.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.0.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.0.exec(command, env)
+    }
+    fn print(&self, _: &str) {}
+    fn now_ms(&self) -> f64 {
+        self.0.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.0.cwd()
+    }
+}
+
 /// "yyyy-MM-dd HH:mm:ss" (UTC) for a time in milliseconds since the epoch.
 pub fn timestamp(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;

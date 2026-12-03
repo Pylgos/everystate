@@ -5,7 +5,7 @@ use crate::intern::*;
 use crate::model::*;
 use crate::value::*;
 use std::cmp::Ordering;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -95,6 +95,53 @@ pub struct CheckOptions {
     /// Where the states are kept; None = in memory. With a store the search runs on one worker, on
     /// values and without the step cache (see `Checker::ext`).
     pub store: Option<Box<dyn crate::store::StateStore>>,
+    /// count the states each action generates and finds (`-coverage`; `Checker::coverage`)
+    pub coverage: bool,
+}
+
+/// What `-coverage` counts during a search (`Checker::cover`). The states an action found are not
+/// here: they are counted at the end, from `Checker::act`.
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// per action: the successors it generated
+    pub(crate) generated: Vec<u64>,
+    /// per action: the new states that only TLC's second pass came to (`Checker::second_pass`)
+    found_again: Vec<u64>,
+    /// per initial predicate: the states it gave, and the complete states it did not hold for
+    init: Vec<[u64; 2]>,
+    /// how often the initial states were enumerated again: for a behaviour (`Checker::cover_replay`),
+    /// or as far as the one that could not be evaluated (`Checker::init_failed`)
+    init_again: Cell<u64>,
+    /// The actions of the successors of the state the sequential search expanded last, and the
+    /// number of states generated before them. They are counted when the next state is expanded or
+    /// at the end, as many as the search got to, so that the loop over the successors pays nothing.
+    last: Vec<u32>,
+    before: u64,
+}
+impl Tally {
+    /// Counts the successors of the state expanded last; `generated` is the search's count now.
+    fn settle(&mut self, generated: u64) {
+        let n = ((generated - self.before) as usize).min(self.last.len());
+        for &a in &self.last[..n] {
+            self.generated[a as usize] += 1;
+        }
+        self.last.clear();
+    }
+    /// The actions of the successors generated for one state.
+    pub(crate) fn count(&mut self, acts: &[u32]) {
+        for &a in acts {
+            self.generated[a as usize] += 1;
+        }
+    }
+}
+/// One line of TLC's coverage report: an initial predicate or an action, with its two counts.
+pub struct CoverLine {
+    pub label: String,
+    pub init: bool,
+    /// an action: the new states it found; an initial predicate: the states it gave
+    pub distinct: u64,
+    /// an action: the states it generated; an initial predicate: also the complete states it did not hold for
+    pub generated: u64,
 }
 
 /// How to run the search on several threads. Every worker thread builds its own copy of the model
@@ -774,6 +821,8 @@ pub struct Checker<'a> {
     pub generated: u64,
     pub init_generated: u64,
     pub init_distinct: u64,
+    /// `-coverage`: the counts per action and initial predicate; None without it
+    pub(crate) cover: Option<Box<Tally>>,
     pub head: usize,
     pub depth: u32,
     nvars: usize,
@@ -873,6 +922,7 @@ fn store_failed(e: String) -> R<()> {
 
 impl<'a> Checker<'a> {
     pub fn new(model: &'a Model, mut opts: CheckOptions) -> Checker<'a> {
+        let cover = opts.coverage.then(|| Box::new(Tally { generated: vec![0; model.actions.len()], found_again: vec![0; model.actions.len()], ..Default::default() }));
         let ev = model.ev;
         let ext = opts.store.take().map(|p| Box::new(crate::store::Stored::new(p, model.vars.len())));
         let opts_record = opts.record_graph;
@@ -927,6 +977,7 @@ impl<'a> Checker<'a> {
             generated: 0,
             init_generated: 0,
             init_distinct: 0,
+            cover,
             head: 0,
             depth: 0,
             nvars: model.vars.len(),
@@ -1463,7 +1514,10 @@ impl<'a> Checker<'a> {
     /// shows all the same. A successor the search had not come to is in TLC's set of fingerprints after
     /// it, and in the queue when nothing was wrong with it; and the exit status is that of the
     /// exception that ended the pass, if one did (`failed`).
-    fn second_pass(&mut self, r: &mut CheckResult, sid: usize, quiet: i32) {
+    ///
+    /// True when it was an action that failed, before the state had any successor: TLC's worker then
+    /// takes the state for a deadlock too, which matters to `-coverage` only (`run`).
+    fn second_pass(&mut self, r: &mut CheckResult, sid: usize, quiet: i32) -> bool {
         let s = self.state_at(sid);
         let lvl = self.level_of(sid);
         self.set_level(lvl);
@@ -1478,17 +1532,32 @@ impl<'a> Checker<'a> {
         };
         let mut new: std::collections::HashSet<u64> = Default::default();
         let mut pass: R<bool> = Ok(true);
-        for t in succs.iter().take(whole) {
+        let mut looked = 0;
+        let mut fresh = vec![];
+        for (t, &a) in succs.iter().zip(&acts).take(whole) {
+            looked += 1;
+            let distinct = r.distinct;
             pass = self.second_look(r, &s, t, lvl, &mut new);
+            if r.distinct > distinct {
+                fresh.push(a);
+            }
             if !matches!(pass, Ok(true)) {
                 break;
             }
         }
+        if let Some(c) = self.cover.as_deref_mut() {
+            c.count(&acts[..looked]);
+            for a in fresh {
+                c.found_again[a as usize] += 1;
+            }
+        }
+        let stuck = succs.is_empty() && matches!(&found, Err(e) if !matches!(**e, Fail::Check { .. }));
         r.exit = Some(match (pass, found) {
             (Err(e), _) => Self::thrown_exit(&e),
             (Ok(true), Err(e)) if !matches!(*e, Fail::Check { .. }) => Self::thrown_exit(&e),
             _ => quiet,
         });
+        stuck
     }
 
     /// `second_pass`: the successor `t` of `s`. False at a violation, where the pass ends.
@@ -1538,6 +1607,174 @@ impl<'a> Checker<'a> {
             r.queue += 1;
         }
         Ok(true)
+    }
+
+    /// The lines of TLC's coverage report after a search with `CheckOptions::coverage`: the initial
+    /// predicates, then the actions in the order of where they are written, an action of TLC once
+    /// (`model::Cover`). TLC reports one action per position and leaves out a later one written at
+    /// the same position (another operator of the same INSTANCE statement); so does this.
+    pub fn coverage(&self) -> Option<Vec<CoverLine>> {
+        let c = self.cover.as_deref()?;
+        let m = self.model;
+        if m.actions.is_empty() {
+            return None;
+        }
+        let mut generated = c.generated.clone();
+        let n = ((self.generated.saturating_sub(c.before)) as usize).min(c.last.len());
+        for &a in &c.last[..n] {
+            generated[a as usize] += 1;
+        }
+        let mut found = vec![0u64; m.actions.len()];
+        for &a in &self.act {
+            if a >= 0 {
+                found[a as usize] += 1;
+            }
+        }
+        for (n, more) in found.iter_mut().zip(&c.found_again) {
+            *n += more;
+        }
+        let mut lines: Vec<CoverLine> = vec![];
+        for (i, label) in m.init_labels.iter().enumerate() {
+            let [states, unsat] = c.init.get(i).map_or([0; 2], |x| x.map(|n| n * (1 + c.init_again.get())));
+            lines.push(CoverLine { label: label.label(), init: true, distinct: states, generated: states + unsat });
+        }
+        // the lines of TLC's report, each with the first of our actions that is counted in it
+        let mut of_key: std::collections::HashMap<usize, usize> = Default::default();
+        let mut groups: Vec<(usize, u64, u64)> = vec![];
+        for (i, a) in m.actions.iter().enumerate() {
+            let g = *of_key.entry(a.cover.key).or_insert_with(|| {
+                groups.push((i, 0, 0));
+                groups.len() - 1
+            });
+            groups[g].1 += found[i];
+            groups[g].2 += generated[i];
+        }
+        // (TLC compares the modules of two positions by when it first met their names)
+        let place = |g: &(usize, u64, u64)| {
+            let at = &m.actions[g.0].cover.at;
+            (at.0 .0, at.1)
+        };
+        groups.sort_by_key(|g| (place(g), g.0));
+        groups.dedup_by_key(|g| place(g));
+        for g in &groups {
+            lines.push(CoverLine { label: m.actions[g.0].cover.label(), init: false, distinct: g.1, generated: g.2 });
+        }
+        Some(lines)
+    }
+
+    /// For each action of the model, the action of TLC's that it is, or is a part of (`Cover::held`),
+    /// numbered in the order of the model's.
+    fn tlc_actions(&self) -> Vec<usize> {
+        let mut of_key: std::collections::HashMap<usize, usize> = Default::default();
+        let mut n = 0;
+        let mut of = vec![];
+        for a in &self.model.actions {
+            let fresh = !a.cover.held || !of_key.contains_key(&a.cover.key);
+            of.push(if fresh { n } else { of_key[&a.cover.key] });
+            if fresh {
+                of_key.insert(a.cover.key, n);
+                n += 1;
+            }
+        }
+        of
+    }
+
+    /// `successors` for a state the search has expanded, only to count them (`-coverage`): what the
+    /// actions print is not printed again.
+    fn successors_again(&self, s: &StateRef, out: &mut Vec<StateRef>, out_act: &mut Vec<u32>) -> R<()> {
+        let host = self.ev.host.borrow().clone();
+        let host = self.ev.host.replace(Rc::new(crate::host::Quiet(host)));
+        let r = self.successors(s, out, out_act);
+        self.ev.host.replace(host);
+        self.ev.extra_generated.set(0);
+        r
+    }
+
+    /// `-coverage`: what TLC counts when it generates the states of a behaviour again, to print it or
+    /// to hand it to a POSTCONDITION. It enumerates the initial states (`init`: whether it does), and
+    /// for each step the successors of the first state by one action after the other, all of them, up
+    /// to the action that gives the second state (Tool.getState). It knows the second state by its
+    /// fingerprint, and the last one, with `last_known`, by its values.
+    fn cover_replay(&mut self, init: bool, steps: &[(StateRef, StateRef)], last_known: bool) {
+        let of = self.tlc_actions();
+        let mut more = vec![0u64; of.len()];
+        let (mut succs, mut acts) = (vec![], vec![]);
+        for (j, (s, t)) in steps.iter().enumerate() {
+            succs.clear();
+            acts.clear();
+            // (an action that cannot be evaluated here could not be in the search either)
+            let _ = self.successors_again(s, &mut succs, &mut acts);
+            let known = last_known && j + 1 == steps.len();
+            let fp = self.fingerprint(t).ok();
+            let is = |u: &StateRef| match known {
+                true => (0..self.nvars).all(|k| matches!(val_eq(&u.get(k), &t.get(k)), Ok(true))),
+                false => fp.is_some() && self.fingerprint(u).ok() == fp,
+            };
+            let upto = succs.iter().zip(&acts).filter(|(u, _)| is(u)).map(|(_, &a)| of[a as usize]).min();
+            for &a in &acts {
+                if upto.is_none_or(|g| of[a as usize] <= g) {
+                    more[a as usize] += 1;
+                }
+            }
+        }
+        if let Some(c) = self.cover.as_deref_mut() {
+            c.settle(self.generated);
+            c.before = self.generated;
+            c.init_again.set(c.init_again.get() + init as u64);
+            for (n, m) in c.generated.iter_mut().zip(more) {
+                *n += m;
+            }
+        }
+    }
+
+    /// `-coverage`: TLC's counts for the behaviour of the violation `r` (`cover_replay`).
+    ///  - A step that violates an invariant or an action property, and a deadlock: the behaviour is
+    ///    generated to be printed (TLCTrace.printTrace: not when it is the step from an initial state,
+    ///    which is only looked up, or an initial state alone), and once more for the postconditions
+    ///    (Worker.doPostCondition), whether there are any or not.
+    ///  - A temporal counterexample: once, with the step that closes the loop (LiveWorker.printTrace).
+    ///  - A successor with a variable left undefined: TLC has counted it for its action. It generates
+    ///    the behaviour once, to print it, and that state as the last one: all successors of the
+    ///    actions before, and those of its action. (Of that action only the ones up to it are counted
+    ///    here, and no part of the same action of TLC's that comes later in the model.)
+    ///
+    /// An evaluation error has its own way (`second_pass`).
+    pub(crate) fn cover_behaviour(&mut self, r: &CheckResult) {
+        let (true, Some(tr)) = (self.cover.is_some(), &r.trace) else { return };
+        let mut steps: Vec<(StateRef, StateRef)> = tr.windows(2).map(|w| (w[0].state.clone(), w[1].state.clone())).collect();
+        match r.status {
+            "invariant" | "action-property" if !steps.is_empty() => {
+                self.cover_replay(steps.len() > 1, &steps, true);
+                self.cover_replay(true, &steps, true);
+            }
+            "deadlock" => {
+                if !steps.is_empty() {
+                    self.cover_replay(true, &steps, false);
+                }
+                self.cover_replay(true, &steps, false);
+            }
+            "incomplete" => {
+                let Some(s) = tr.last().map(|x| x.state.clone()) else { return };
+                if !steps.is_empty() {
+                    self.cover_replay(true, &steps, false);
+                }
+                let (mut succs, mut acts) = (vec![], vec![]);
+                if self.successors_again(&s, &mut succs, &mut acts).is_err() {
+                    // (the one in the search, and the one generated again)
+                    acts.extend([self.act_now.get(); 2]);
+                }
+                if let Some(c) = self.cover.as_deref_mut() {
+                    c.count(&acts);
+                }
+            }
+            "liveness" => {
+                if let Some(to) = r.loop_to.filter(|&to| to >= 0 && (to as usize) + 1 < tr.len()) {
+                    steps.push((tr[tr.len() - 1].state.clone(), tr[to as usize].state.clone()));
+                }
+                self.cover_replay(true, &steps, false);
+            }
+            _ => {}
+        }
     }
 
     fn outdegree(&self) -> Option<Outdegree> {
@@ -1742,13 +1979,19 @@ impl<'a> Checker<'a> {
     /// Calls `each` with every state satisfying the initial predicate, in enumeration order (duplicates
     /// included), as soon as it is found. `each` may evaluate other predicates on other states; an error
     /// from it ends the enumeration.
-    fn each_init(ev: &Evaluator, model: &Model, nvars: usize, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
+    ///
+    /// With `tally` (`-coverage`) it counts, per initial predicate, what TLC counts: a state for the
+    /// predicate in which its last variable got a value (`done`), and for that one too a complete state
+    /// that a later conjunct does not hold for (`Evaluator::init_unsat`).
+    fn each_init(ev: &Evaluator, model: &Model, nvars: usize, tally: Option<&RefCell<Vec<[u64; 2]>>>, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
         let buf = StateData::blank(nvars);
         ev.set_state(&buf, None);
         ev.init_mode.set(true);
         ev.prime_depth.set(0);
         ev.n_assigned.set(0);
-        fn go(ev: &Evaluator, model: &Model, nvars: usize, i: usize, buf: &StateRef, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
+        ev.init_unsat.set(0);
+        #[allow(clippy::too_many_arguments)]
+        fn go(ev: &Evaluator, model: &Model, nvars: usize, i: usize, done: Option<usize>, buf: &StateRef, tally: Option<&RefCell<Vec<[u64; 2]>>>, each: &mut dyn FnMut(StateRef) -> R<()>) -> R<()> {
             let preds = &model.inits;
             if i == preds.len() {
                 if (0..nvars).any(|k| buf.is_undef(k)) {
@@ -1765,6 +2008,9 @@ impl<'a> Checker<'a> {
                         ),
                     }));
                 }
+                if let Some(t) = tally {
+                    t.borrow_mut()[done.unwrap_or(i - 1)][0] += 1;
+                }
                 let (assigned, depth) = (ev.n_assigned.get(), ev.call_depth.get());
                 let r = each(StateData::new(buf.snapshot(nvars)));
                 // the enumeration goes on in the state it was building
@@ -1773,11 +2019,25 @@ impl<'a> Checker<'a> {
                 ev.prime_depth.set(0);
                 ev.n_assigned.set(assigned);
                 ev.call_depth.set(depth);
+                ev.init_unsat.set(0);
                 return r;
             }
-            ev.enumerate(preds[i].e, &preds[i].ctx, &mut || go(ev, model, nvars, i + 1, buf, each))
+            // (what was counted up to here belongs to the predicate that completed the state, or to this one)
+            let me = done.unwrap_or(i);
+            let note = |to: usize| {
+                if let Some(t) = tally {
+                    t.borrow_mut()[to][1] += ev.init_unsat.take();
+                }
+            };
+            let r = ev.enumerate(preds[i].e, &preds[i].ctx, &mut || {
+                note(me);
+                let done = done.or_else(|| (ev.n_assigned.get() == nvars as i64).then_some(i));
+                go(ev, model, nvars, i + 1, done, buf, tally, each)
+            });
+            note(me);
+            r
         }
-        let r = go(ev, model, nvars, 0, &buf, each);
+        let r = go(ev, model, nvars, 0, None, &buf, tally, each);
         ev.init_mode.set(false);
         r
     }
@@ -1785,7 +2045,7 @@ impl<'a> Checker<'a> {
     /// All states satisfying the initial predicate, in enumeration order (duplicates included).
     pub fn enumerate_init(&self) -> R<Vec<StateRef>> {
         let mut found: Vec<StateRef> = vec![];
-        Self::each_init(self.ev, self.model, self.nvars, &mut |s| {
+        Self::each_init(self.ev, self.model, self.nvars, None, &mut |s| {
             found.push(s);
             Ok(())
         })?;
@@ -1816,14 +2076,16 @@ impl<'a> Checker<'a> {
         // One worker checks every initial state as it is found, as TLC does: a violation is reported
         // before a later state is computed (or cannot be), and the candidates are never all in memory.
         // Several workers share them out, so they are collected first, unless finding or checking a state
-        // may have an effect: then the order of the two matters.
+        // may have an effect: then the order of the two matters. So it does to `-coverage`, which counts
+        // the states found up to the one the run ends with.
         #[cfg(not(target_arch = "wasm32"))]
-        let collect = self.par.is_some() && !m.inits.iter().chain(&m.constraints).chain(&m.invariants).chain(&m.implied_inits).chain(&m.view).any(|p| crate::compile::may_have_effect(p.e));
+        let collect = self.par.is_some() && self.cover.is_none() && !m.inits.iter().chain(&m.constraints).chain(&m.invariants).chain(&m.implied_inits).chain(&m.view).any(|p| crate::compile::may_have_effect(p.e));
         #[cfg(target_arch = "wasm32")]
         let collect = false;
         let mut found: Vec<StateRef> = vec![];
         let mut stop: Option<CheckResult> = None;
-        let r = Self::each_init(self.ev, m, self.nvars, &mut |s| {
+        let tally = self.cover.is_some().then(|| RefCell::new(vec![[0u64; 2]; m.inits.len()]));
+        let r = Self::each_init(self.ev, m, self.nvars, tally.as_ref(), &mut |s| {
             if collect {
                 found.push(s);
                 return Ok(());
@@ -1836,6 +2098,9 @@ impl<'a> Checker<'a> {
             }
             Ok(())
         });
+        if let (Some(c), Some(t)) = (self.cover.as_deref_mut(), tally) {
+            c.init = t.into_inner();
+        }
         if stop.is_some() {
             return stop;
         }
@@ -1878,6 +2143,9 @@ impl<'a> Checker<'a> {
         let mut r = self.error(self.describe_err(e, true), state);
         if matches!(e, Fail::Tla(_)) {
             r.exit = Some(75);
+            if let Some(c) = self.cover.as_deref() {
+                c.init_again.set(c.init_again.get() + 1);
+            }
         }
         r
     }
@@ -2350,7 +2618,7 @@ impl<'a> Checker<'a> {
             };
             let mut found: Option<StateRef> = None;
             if j == 0 {
-                let r = Self::each_init(self.ev, m, self.nvars, &mut |s| {
+                let r = Self::each_init(self.ev, m, self.nvars, None, &mut |s| {
                     if is(None, &s)? {
                         found = Some(s);
                         return Err(Box::new(Fail::Found));
@@ -2450,8 +2718,10 @@ impl<'a> Checker<'a> {
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
         let mut r = self.search(events);
+        let mut failed_at = None;
         if let Some((sid, quiet)) = r.redo.take() {
-            self.second_pass(&mut r, sid, quiet);
+            let stuck = self.second_pass(&mut r, sid, quiet);
+            failed_at = Some((self.level_of(sid) as usize, stuck));
         }
         self.ev.trace_at.take();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2459,6 +2729,17 @@ impl<'a> Checker<'a> {
         if self.lean {
             if let Some(Err(e)) = r.trace.as_mut().map(|t| self.rebuild_trace(t)) {
                 r = self.error(format!("The counterexample could not be rebuilt.\n{}", self.describe_err(&e, false)), None);
+            }
+        }
+        if let (true, Some((lvl, stuck)), Some(tr)) = (self.cover.is_some(), failed_at, &r.trace) {
+            // an evaluation error: TLC printed the behaviour before its second pass, up to the state
+            // it was expanding, and the successor if the error was in one (`cover_behaviour`)
+            let steps: Vec<(StateRef, StateRef)> = tr.windows(2).map(|w| (w[0].state.clone(), w[1].state.clone())).collect();
+            self.cover_replay(lvl > 1, &steps, steps.len() == lvl);
+            if stuck && self.opts.check_deadlock {
+                // (a state without successors so far: the worker goes on to its deadlock report, which
+                // prints nothing after an error but generates the behaviour for the postconditions)
+                self.cover_replay(true, &steps, true);
             }
         }
         if let Some(report) = self.eval_report() {
@@ -2644,6 +2925,11 @@ impl<'a> Checker<'a> {
             let again = generated_failed && (idmode || flat);
             let (idmode, flat, late) = (idmode && !again, flat && !again, idmode && again);
             let extra = ev.extra_generated.replace(0);
+            if let Some(c) = self.cover.as_deref_mut() {
+                c.settle(self.generated);
+                c.last.extend_from_slice(&succ_act);
+                c.before = self.generated + extra;
+            }
             self.generated += extra;
             let mut fresh = 0u32;
             if idmode && !succ_act.is_empty() {

@@ -571,6 +571,50 @@ a temporal counterexample), in simulation after its statistics, and before the r
 run stays the violation. After an error in the specification (an evaluation that fails, an assumption)
 none is evaluated, as in TLC.
 
+## The coverage report
+
+`-coverage` prints the lines of TLC's report (CostModelCreator.report) about the initial predicates
+and the actions: `distinct:generated`. Nothing is counted without it (`Checker::cover` is None), and
+the search loop pays for nothing but that test once per state expanded. The parts:
+
+- **What a line is called and which actions share it** is decided where `Next` is split
+  (`model::Cover`, `InDef` in `Builder::split`, `process_spec` for the initial predicates): TLC names
+  an action after the definition it is in, with the position of the part in parentheses when it is
+  not the whole body, and it does not take apart an operator of an instance with substitutions or a
+  conjunction with one item. Actions with the same `Cover::key` are one line; those that are also
+  `held` are one action to TLC, which matters below. The positions need the left-hand side of a
+  definition (`Def::head`, `DefNode::head`, `InstNode::head`) and where a bullet stands
+  (`Wrap::Bullet`). Labels are made only when the report is (`Cover::label`).
+- **Generated**: the action of every successor, as the search has it (`succ_act`). The sequential
+  loop only keeps the actions of the last state's successors (`Tally::last`) and counts them when
+  the next state is expanded or at the end, as many as the search got to before it stopped
+  (`Tally::settle`). A worker sends them with its chunk (`ChunkOut::acts`) and the merge counts
+  them state by state (`merge_state`, `level_ids`), so the figures do not depend on the workers.
+- **Distinct** is not counted: it is the number of states whose first action is that one
+  (`Checker::act`), at the end, and the states that only the second pass over an evaluation error
+  came to (`Tally::found_again`).
+- **Initial predicates** (`each_init` with a tally): a state counts for the predicate that gave its
+  last variable a value, and so does a complete state that a later conjunct rejects
+  (`Evaluator::init_unsat`). The figures are those up to the state the run ends with, so with
+  `-coverage` the initial states are checked as they are found, also with several workers
+  (`compute_init`, `collect`). After an evaluation error there, TLC enumerates them once more up to
+  that state (`init_failed`).
+- **After a violation** TLC generates states again and counts them: to print the behaviour and for
+  the postconditions (`Checker::cover_behaviour`), and in its second pass over the state of an
+  evaluation error (`second_pass`, and `run` for the behaviour printed before it). For a step it
+  takes its own actions in order, all successors of each, up to the first action that gives the
+  state (`cover_replay`, `tlc_actions`). When an action failed before the state had a successor,
+  TLC's worker goes on to the deadlock check and generates the behaviour once more (`second_pass`,
+  `stuck`). A successor with an undefined variable is counted too, and the step to it
+  (`cover_behaviour`, "incomplete"). The behaviour has to be the one TLC prints for the figures to
+  be TLC's. The actions are evaluated with a host that does not print (`host::Quiet`): the option
+  adds the report to the output and nothing else.
+- **Printing** (`Reporter::coverage` in `cli.rs`): once, in front of the final progress line and the
+  state counts, wherever `report` prints those; `-json` adds the member `coverage`.
+
+Not modelled: see CONFORMANCE.md (the other lines of TLC's report, simulation, what TLC generates
+again for a tableau, the parts of an operator of a LET). `test/coverage.test.ts` has TLC's lines for the models in `test/coverage`.
+
 ## The state store
 
 By default every state the search finds stays in memory until the run ends. With a state store
@@ -868,7 +912,7 @@ Read by the launcher and the scripts:
 ## Tests and gates
 
 `npm test` needs only the built binary and `wasm/everystate.wasm`: unit tests of the CLI, pretty-printer,
-PlusCal translator, simulation, conformance, liveness (`liveness.test.ts`, `lncheck.test.ts`) and the WebAssembly API (`test/*.test.ts`), the
+PlusCal translator, simulation, conformance, liveness (`liveness.test.ts`, `lncheck.test.ts`), the coverage report (`coverage.test.ts`) and the WebAssembly API (`test/*.test.ts`), the
 regression suite (`test/regress.test.ts`), the community-module fixtures (`test/community.mjs`) and the
 worker tests (`test/workers.mjs`). `test/store.test.ts` compares the state store with memory; its
 native half runs only when the binary was built with `--features sqlite` (CI builds that after the
