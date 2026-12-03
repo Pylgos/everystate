@@ -126,8 +126,9 @@ operators.
 Every call runs in a new instance of the module, so a process that lives long can call `check` and
 `checkAsync` as often as it likes: nothing of a call stays in memory once the JavaScript engine has
 collected its instance, and the result does not depend on the calls before it. 2,000 checks of a
-29-state specification in one process stay at 85 MB of resident memory in Node 22 and 71 MB in Bun
-(not measured in a Worker); the new instance costs about 10 ms per call in Node and 2 ms in Bun. The
+29-state specification in one process stay under 105 MB of resident memory in Node 22 (around 85 MB
+most of the time) and 71 MB in Bun (not measured in a Worker); the new instance costs about 10 ms
+per call in Node and 2 ms in Bun. The
 Rust crate is made for one check per process, as the command is: a check does not free what it
 parsed, and the next check in the same process would inherit its string table, whose order decides
 what `CHOOSE` picks (ARCHITECTURE.md, "One check per process").
