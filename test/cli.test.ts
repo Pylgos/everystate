@@ -442,7 +442,8 @@ test('an invariant that names an earlier one is reported as when both are evalua
     fs.writeFileSync(path.join(dir, 'Shared.cfg'), `${model}\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`);
     return spawnSync(bin, [...args, 'Shared.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
   };
-  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));
+  // (without the times of day, which differ when a second passes between two runs)
+  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of')).replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, '');
   const [steps, inits] = ['INIT Init\nNEXT Next', 'INIT Every\nNEXT Stay'];
   // (the first line is TLC's; for an error in an initial state TLC's is the error itself, so none is given)
   const said: [string, string, string | null][] = [
