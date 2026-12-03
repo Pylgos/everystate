@@ -25,6 +25,11 @@ Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y
 const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
 // a process that logs where it started: strings, numbers and tuples in the state
 const LOG = "VARIABLES phase, n, log\nInit == phase = \"idle\" /\\ n = 0 /\\ log = <<>>\nStart == phase = \"idle\" /\\ n < 4 /\\ phase' = \"busy\" /\\ log' = <<phase, n>> /\\ UNCHANGED n\nStep == phase = \"busy\" /\\ phase' = (IF n = 3 THEN \"late\" ELSE \"idle\") /\\ n' = n + 1 /\\ UNCHANGED log\nReset == phase = \"late\" /\\ phase' = \"idle\" /\\ n' \\in 0..2 /\\ log' = <<>>\nNext == Start \\/ Step \\/ Reset";
+// issue 63: an action property and an invariant found to hold for thousands of combinations of the values
+// they read (the memos of stepmemo.rs), also with the action false and the subscript unchanged; `t` is
+// read by neither, so every combination comes back
+const WIDE = (prop, sub = 'vars') => m('T', 'Naturals', `VARIABLES x, y, t\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0 /\\ t = 0\nNext == \\/ x < 40 /\\ x' = x + 1 /\\ UNCHANGED <<y, t>>\n        \\/ y < 40 /\\ y' = y + 1 /\\ UNCHANGED <<x, t>>\n        \\/ t < 2 /\\ t' = t + 1 /\\ UNCHANGED <<x, y>>\nSpec == Init /\\ [][Next]_<<x, y, t>>\nInv == x + y <= 80\nProp == [][${prop}]_${sub}`);
+const WIDE_CFG = 'SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n';
 export const cases = [
   { name: 'issue18-cardinality-of-nested-filter', cfg: INV, tla: m('T', 'FiniteSets, Naturals', `Keys == {"p", "q"} \\X {"x", "y"}\nVARIABLE on\nInit == on = [k \\in Keys |-> FALSE]\nNext == \\E k \\in Keys : on' = [on EXCEPT ![k] = TRUE]\nOpen == {k \\in Keys : on[k]}\nInv == Cardinality({k \\in Open : k[1] = "p"}) <= 1`) },
   ...[['cross', '{k \\in {0} \\X {0} : b}'], ['tuple-pattern', '{<<x, y>> \\in {0} \\X {0} : b}'], ['subset', '{k \\in SUBSET {0} : b}'], ['fcnset', '{f \\in [{0} -> {0}] : b}'],
@@ -215,6 +220,9 @@ Next == x < 3 /\\ x' = x + 1`) })),
   // the order of strings: TLC has seen those that are tokens of a module it read (its standard modules too,
   // and _TLCTrace always) before the others, and CHOOSE takes the first; the number of states says which
   ...[['a-standard-module', 'Naturals, Sequences', '"zz", "seq", "val", "b", "a"'], ['no-module-named', 'Naturals', '"zz", "level", "out", "d", "e"'],
-    ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]
-    .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
+    ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]    .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
+  { name: 'issue63-many-combinations', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y") },
+  { name: 'issue63-many-combinations-quiet', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0", 'x') },
+  { name: 'issue63-many-combinations-violated', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y /\\ ~(x = 39 /\\ y = 37 /\\ x' = 40)") },
+  { name: 'issue63-many-combinations-quiet-violated', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0 /\\ ~(x = 39 /\\ y = 37)", 'x') },
 ];

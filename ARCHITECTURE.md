@@ -394,7 +394,10 @@ which it was found false while `v` had a value. A step with a known combination 
 any other is, in the two parts of `[A]_v` and in TLC's order (`A` first, so an error in `A` is
 reported also on a step that leaves `v` alone). A step that does not satisfy the property is
 evaluated once more by the code that reports it. A memo that knows fewer than one step in eight is
-dropped and tried again later, at doubling intervals. A property without a memo is evaluated on
+dropped and tried again later, at doubling intervals. The combinations of a memo all have the same
+number of ids, so they are kept side by side in arrays with a table of their numbers over them
+(`Keys`: four bytes per id and eight to sixteen for the table; at most 2^18 per set, shared out among
+the properties). Every worker has its own memos. A property without a memo is evaluated on
 every step, as on rows of values (`step_holds`). With debug assertions every known step is evaluated
 too, and must hold.
 
