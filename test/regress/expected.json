@@ -2058,5 +2058,25 @@
   "exit": 75,
   "generated": 3,
   "distinct": 2
+ },
+ "issue63-many-combinations": {
+  "exit": 0,
+  "generated": 13203,
+  "distinct": 5043
+ },
+ "issue63-many-combinations-quiet": {
+  "exit": 0,
+  "generated": 13203,
+  "distinct": 5043
+ },
+ "issue63-many-combinations-violated": {
+  "exit": 13,
+  "generated": 13081,
+  "distinct": 5000
+ },
+ "issue63-many-combinations-quiet-violated": {
+  "exit": 13,
+  "generated": 13081,
+  "distinct": 5000
  }
 }

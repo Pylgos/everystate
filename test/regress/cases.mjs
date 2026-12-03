@@ -84,6 +84,11 @@ const incomplete = Object.entries({ 'second-action': "(x < 3 /\\ x' = x + 1 /\\ 
 const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
 // a process that logs where it started: strings, numbers and tuples in the state
 const LOG = "VARIABLES phase, n, log\nInit == phase = \"idle\" /\\ n = 0 /\\ log = <<>>\nStart == phase = \"idle\" /\\ n < 4 /\\ phase' = \"busy\" /\\ log' = <<phase, n>> /\\ UNCHANGED n\nStep == phase = \"busy\" /\\ phase' = (IF n = 3 THEN \"late\" ELSE \"idle\") /\\ n' = n + 1 /\\ UNCHANGED log\nReset == phase = \"late\" /\\ phase' = \"idle\" /\\ n' \\in 0..2 /\\ log' = <<>>\nNext == Start \\/ Step \\/ Reset";
+// issue 63: an action property and an invariant found to hold for thousands of combinations of the values
+// they read (the memos of stepmemo.rs), also with the action false and the subscript unchanged; `t` is
+// read by neither, so every combination comes back
+const WIDE = (prop, sub = 'vars') => m('T', 'Naturals', `VARIABLES x, y, t\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0 /\\ t = 0\nNext == \\/ x < 40 /\\ x' = x + 1 /\\ UNCHANGED <<y, t>>\n        \\/ y < 40 /\\ y' = y + 1 /\\ UNCHANGED <<x, t>>\n        \\/ t < 2 /\\ t' = t + 1 /\\ UNCHANGED <<x, y>>\nSpec == Init /\\ [][Next]_<<x, y, t>>\nInv == x + y <= 80\nProp == [][${prop}]_${sub}`);
+const WIDE_CFG = 'SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n';
 export const cases = [
   { name: 'issue18-cardinality-of-nested-filter', cfg: INV, tla: m('T', 'FiniteSets, Naturals', `Keys == {"p", "q"} \\X {"x", "y"}\nVARIABLE on\nInit == on = [k \\in Keys |-> FALSE]\nNext == \\E k \\in Keys : on' = [on EXCEPT ![k] = TRUE]\nOpen == {k \\in Keys : on[k]}\nInv == Cardinality({k \\in Open : k[1] = "p"}) <= 1`) },
   ...[['cross', '{k \\in {0} \\X {0} : b}'], ['tuple-pattern', '{<<x, y>> \\in {0} \\X {0} : b}'], ['subset', '{k \\in SUBSET {0} : b}'], ['fcnset', '{f \\in [{0} -> {0}] : b}'],
@@ -282,5 +287,9 @@ Next == x < 3 /\\ x' = x + 1`) })),
   ...['Spec', 'PerProc', 'PerAction', 'Strong', 'Whole', 'Mixed', 'Let', 'Other'].flatMap(spec => ['Live', 'Some', 'Often', 'Settles', 'Enters'].flatMap(prop =>
     [['', ''], ['-view', 'VIEW V\n'], ['-constraint', 'CONSTRAINT Few\n']].map(([n, extra]) => ({ name: `issue101-${spec}-${prop}${n}`.toLowerCase(), file: 'Issue101.tla',
       cfg: `SPECIFICATION ${spec}\nCONSTANT N = 3\nINVARIANT Mutex\nPROPERTY ${prop}\n${extra}` })))),
+  { name: 'issue63-many-combinations', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y") },
+  { name: 'issue63-many-combinations-quiet', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0", 'x') },
+  { name: 'issue63-many-combinations-violated', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y /\\ ~(x = 39 /\\ y = 37 /\\ x' = 40)") },
+  { name: 'issue63-many-combinations-quiet-violated', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0 /\\ ~(x = 39 /\\ y = 37)", 'x') },
   ...evalErrors, ...javaErrors, ...incomplete,
 ];

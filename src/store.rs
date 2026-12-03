@@ -20,8 +20,8 @@
 //! the number of records (u32) and a checksum of all of that and of the chunk's first state number
 //! (u64): a provider that returns other bytes than it was given, or another chunk, is noticed. A record
 //! is the state's parent + 1 and its action + 1 as varints (0 for an initial state), then its variables
-//! as `codec::ser_state` writes them. Strings and model values in a record are ids of this process's
-//! string table, so a store is the working storage of one run: nothing else can read it.
+//! as `codec::ser_state` writes them. Strings and model values in a record are codes for ids of this
+//! process's string table, so a store is the working storage of one run: nothing else can read it.
 use crate::codec::{get_u, put_u, ser_var, De, Fx};
 use crate::eval::StateRef;
 use std::cell::{Cell, RefCell};
