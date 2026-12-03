@@ -28,6 +28,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[derive(Clone, Copy)]
 pub struct Cx<'a> {
     pub ev: &'a Evaluator,
     /// the frame: bound variables, values of by-name parameters and LET definitions, `@`
@@ -55,6 +56,9 @@ pub struct Cx<'a> {
     /// a successor found from a step-cache entry is fingerprinted there, and dropped when it is a known
     /// state
     pub fpx: Option<&'a FpCtx<'a>>,
+    /// inside a call of a recursive definition (`RecFn`): the call, and the caller's `Cx`, in which the
+    /// arguments are evaluated
+    call: Option<(&'a Call, &'a Cx<'a>)>,
 }
 /// What fingerprinting a successor from its parent's ids needs (see `Checker::row_fingerprint`).
 pub struct FpCtx<'a> {
@@ -323,15 +327,73 @@ enum ScK {
     Arg { name: Name, node: N, sc: Rc<Sc>, bd: ArgBd },
     /// one definition of a LET group; `below` is the scope under the whole group
     /// (`root`: the definition is part of the context the action starts from, see `root_scope`)
-    Let { d: &'static DefNode, defs: &'static [LetDef], below: Rc<Sc>, head: bool, cache: usize, ce: RefCell<Option<(Rc<CE>, bool)>>, root: bool },
+    Let { d: &'static DefNode, defs: &'static [LetDef], below: Rc<Sc>, head: bool, cache: usize, ce: RefCell<Option<(Rc<CE>, bool, bool)>>, root: bool },
     /// a value bound in the context the action starts from
     RootVal { name: Name, v: Value },
+    /// parameter `idx` of a recursive definition compiled as a function (`RecFn`): its value is kept in
+    /// `slot` of the call's frame once computed, and the tree-walker's thunk for it in `thunk` once a
+    /// fallback needed one
+    Param { name: Name, idx: usize, slot: usize, thunk: usize },
 }
 enum ArgBd {
     Const(Value),
     /// `stable`: the value cannot change while the binding lives (no dependence on the next state)
-    ByName { ce: Rc<CE>, cache: Option<usize>, stable: bool },
+    /// `lazy`: what a use as the function of `f[x]` evaluates, when that is not `ce` (see `Comp::lazy_arg`)
+    /// `rec`: evaluating it may call a recursive definition (see `Comp::rec_seen`)
+    ByName { ce: Rc<CE>, lazy: Option<Rc<CE>>, cache: Option<usize>, stable: bool, rec: bool },
 }
+/// A call of a recursive definition: its arguments, compiled in the caller's scope `sc`.
+struct Call {
+    args: Vec<CallArg>,
+    sc: Rc<Sc>,
+}
+struct CallArg {
+    node: N,
+    ce: CE,
+    lazy: Option<Rc<CE>>,
+}
+/// A definition that can apply itself again (RECURSIVE), compiled once as a function: every call
+/// evaluates the body in a frame of its own. A parameter is evaluated in the caller's frame the first
+/// time the body uses it and kept for the rest of the call, as the tree-walker's thunk is. Only for a
+/// definition that cannot prime or assign, so that a value once computed stays right.
+struct RecFn {
+    /// (set when the body is compiled, which is after the calls inside it are)
+    body: OnceCell<CE>,
+    nslots: Cell<usize>,
+    /// frames not in use, all slots cleared
+    pool: RefCell<Vec<StateRef>>,
+}
+impl RecFn {
+    fn frame(&self) -> StateRef {
+        self.pool.borrow_mut().pop().unwrap_or_else(|| StateData::blank(self.nslots.get().max(1)))
+    }
+    fn release(&self, f: StateRef) {
+        for i in 0..self.nslots.get() {
+            f.clear(i);
+        }
+        self.pool.borrow_mut().push(f);
+    }
+}
+/// The tree-walker stops at 6000 nested applications of definitions with parameters. Compiled code
+/// counts the calls of recursive definitions and the inlined definitions around them in the same
+/// counter, and gives up some way before that (it may count a few less: `One` moves an element out of
+/// the definitions it was written in), so that the tree-walker decides the cases near the limit.
+const DEPTH_MAX: u32 = 6000 - 100;
+/// A function constructor at the top of a definition (`f[x \in S] == e`, not recursive), compiled for
+/// application to one argument: what `LazyFcn::apply` does for a function that is `bare`.
+struct FnPt {
+    sets: OnceCell<Vec<CE>>,
+    /// per bound: the index of its set, and where the names it binds go
+    pats: OnceCell<Vec<(usize, Pat)>>,
+    body: OnceCell<CE>,
+    nslots: Cell<usize>,
+    pool: RefCell<Vec<StateRef>>,
+}
+enum Pat {
+    Names(Vec<usize>),
+    Tuple(Vec<usize>),
+}
+type FnPts = Rc<RefCell<std::collections::HashMap<usize, Rc<FnPt>>>>;
 
 /// The tree-walker's context for a scope, from the current frame.
 /// `share`: values the compiled code has already computed for parameters and LET definitions are passed
@@ -352,7 +414,8 @@ fn build(sc: &Rc<Sc>, cx: &Cx, share: bool) -> R<C> {
             // a value the compiled code already has is passed on instead of a thunk that would compute it again
             let known = match bd {
                 ArgBd::Const(v) => Some(v.clone()),
-                ArgBd::ByName { cache: Some(slot), .. } if share => Some(cx.f.get(*slot)).filter(|v| !matches!(v, Value::Undef)),
+                // (not a function that `f[x]` left unevaluated: the tree-walker makes its own of the thunk)
+                ArgBd::ByName { cache: Some(slot), .. } if share => Some(cx.f.get(*slot)).filter(|v| !matches!(v, Value::Undef | Value::LazyFcn(_))),
                 _ => None,
             };
             let v = match known {
@@ -362,6 +425,19 @@ fn build(sc: &Rc<Sc>, cx: &Cx, share: bool) -> R<C> {
             cons(*name, v, &below(cx)?)
         }
         ScK::Let { root: true, .. } | ScK::RootVal { .. } => below(cx)?,
+        ScK::Param { name, idx, slot, thunk } => {
+            let mut v = if share { cx.f.get(*slot) } else { Value::Undef };
+            if matches!(v, Value::Undef | Value::LazyFcn(_)) {
+                // not evaluated yet: the thunk the tree-walker would have bound, made once per call
+                v = cx.f.get(*thunk);
+                if matches!(v, Value::Undef) {
+                    let Some((call, up)) = cx.call else { return bail() };
+                    v = cx.ev.mk_arg(call.args[*idx].node, &build(&call.sc, up, share)?)?;
+                    cx.f.set(*thunk, v.clone());
+                }
+            }
+            cons(*name, v, &below(cx)?)
+        }
         ScK::Let { defs, below: b, head, .. } => {
             debug_assert!(*head);
             let ctx = cx.ev.bind_let(defs, &build(b, cx, share)?);
@@ -715,6 +791,18 @@ struct Comp {
     /// the one a structural node of `act_inner1` leaves for `act_inner0` to pass on
     skel: Option<Skel>,
     skel_out: Option<Skel>,
+    /// the recursive definitions met so far (None: one that cannot be compiled as a function)
+    recs: std::collections::HashMap<usize, Option<Rc<RecFn>>>,
+    /// whether a definition can reach itself (`recursive`), for all the plans of one `compile`: the
+    /// answer takes a walk over everything the definition can reach
+    reaches: Rc<RefCell<std::collections::HashMap<usize, bool>>>,
+    /// the function constructors compiled for application, by the address of their node
+    fnpts: FnPts,
+    /// set while compiling an expression that may call a recursive definition: the inlined definitions
+    /// around such a call count as nested applications (`DEPTH_MAX`)
+    rec_seen: bool,
+    /// fallbacks compiled so far
+    nfb: u32,
     /// in an invariant: the definitions that are invariants checked before it, which hold when it runs
     held: Vec<usize>,
 }
@@ -848,6 +936,7 @@ enum Found {
     /// a LET definition: its scope node and the head of its group
     Let(Rc<Sc>, Rc<Sc>),
     Arg(Rc<Sc>),
+    Param { idx: usize, slot: usize },
     No,
 }
 
@@ -858,6 +947,7 @@ fn lookup(sc: &Rc<Sc>, nm: Name) -> Found {
         match &s.k {
             ScK::Slot { name, slot } if *name == nm => return Found::Slot(*slot),
             ScK::Arg { name, .. } if *name == nm => return Found::Arg(s.clone()),
+            ScK::Param { name, idx, slot, .. } if *name == nm => return Found::Param { idx: *idx, slot: *slot },
             ScK::Let { d, head: h, .. } => {
                 if *h {
                     head = Some(s);
@@ -1005,7 +1095,7 @@ fn var_of(n: N) -> Option<usize> {
 
 impl Comp {
     fn new(cache: bool, plan_id: u32) -> Comp {
-        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None, held: vec![] }
+        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None, recs: Default::default(), reaches: Default::default(), fnpts: Default::default(), rec_seen: false, nfb: 0, held: vec![] }
     }
     /// The compiled bounds of a quantifier and the scope of its body. None when a bound has no set.
     fn bounds(&mut self, bounds: &'static [Bound], sc: &Rc<Sc>) -> Option<(Bnds, Rc<Sc>)> {
@@ -1043,6 +1133,7 @@ impl Comp {
         if level_of(n) >= 2 {
             self.unstable = true;
         }
+        self.nfb += 1;
         fb(n, sc)
     }
 
@@ -1063,9 +1154,13 @@ impl Comp {
                 E::Bool(b) => ArgBd::Const(Value::Bool(*b)),
                 _ => {
                     let was = std::mem::replace(&mut self.unstable, false);
+                    let was_rec = std::mem::replace(&mut self.rec_seen, false);
                     let ce = self.expr(a, sc);
+                    let lazy = self.lazy_arg(a, sc);
                     let stable = !self.unstable;
                     self.unstable |= was;
+                    let rec = self.rec_seen;
+                    self.rec_seen |= was_rec;
                     // a value that cannot change during the call is kept in a slot after its first use
                     // (not worth it for a string or a name that is itself a slot or a constant)
                     let trivial = matches!(a.e, E::Str(..))
@@ -1081,7 +1176,7 @@ impl Comp {
                     } else {
                         None
                     };
-                    ArgBd::ByName { ce: Rc::new(ce), cache, stable }
+                    ArgBd::ByName { ce: Rc::new(ce), lazy, cache, stable, rec }
                 }
             };
             inner = push(&inner, ScK::Arg { name: p.name, node: a, sc: sc.clone(), bd });
@@ -1089,13 +1184,15 @@ impl Comp {
         Some((inner, clear))
     }
 
-    /// What a use of a by-name binding evaluates.
-    fn by_name(ce: Rc<CE>, cache: Option<usize>) -> CE {
+    /// What a use of a by-name binding evaluates. `whole`: the slot may hold a function that a use as
+    /// `f[x]` left unevaluated (`lazy_arg`), which is not the value of any other use: the tree-walker
+    /// evaluates it in full there (`unthunk`).
+    fn by_name(ce: Rc<CE>, cache: Option<usize>, whole: bool) -> CE {
         match cache {
             None => Box::new(move |cx| ce(cx)),
             Some(slot) => Box::new(move |cx| {
                 let v = cx.f.get(slot);
-                if !matches!(v, Value::Undef) {
+                if !matches!(v, Value::Undef) && !(whole && matches!(v, Value::LazyFcn(_))) {
                     return Ok(v);
                 }
                 let v = ce(cx)?;
@@ -1105,8 +1202,126 @@ impl Comp {
         }
     }
 
+    /// What a use of a parameter of a recursive definition evaluates: the argument, in the caller's
+    /// frame, the first time. `lazy`: the use is as the function of `f[x]`.
+    fn param(idx: usize, slot: usize, lazy: bool) -> CE {
+        Box::new(move |cx| {
+            let v = cx.f.get(slot);
+            // (a function that a use as `f[x]` left unevaluated is not the value of another use)
+            if !matches!(v, Value::Undef) && (lazy || !matches!(v, Value::LazyFcn(_))) {
+                return Ok(v);
+            }
+            let Some((call, up)) = cx.call else { return bail() };
+            let a = &call.args[idx];
+            let v = match &a.lazy {
+                Some(l) if lazy => l(up)?,
+                _ => (a.ce)(up)?,
+            };
+            cx.f.set(slot, v.clone());
+            Ok(v)
+        })
+    }
+
+    /// What the function `f` of `f[x]` evaluates to when the tree-walker would not evaluate it as an
+    /// ordinary expression (`eval_fn_operand`): a function constructor stays unevaluated, a `LazyFcn`,
+    /// and is applied at the one argument. None: `f` is not of the kinds handled here.
+    fn lazy_operand(&mut self, f: N, sc: &Rc<Sc>) -> Option<CE> {
+        let E::App { name, args, r, .. } = &f.e else { return None };
+        if !args.is_empty() {
+            return None;
+        }
+        match r.get() {
+            Res::Local => match lookup(sc, *name) {
+                Found::Param { idx, slot } => {
+                    self.rec_seen = true;
+                    Some(Comp::param(idx, slot, true))
+                }
+                // a parameter shares the value of its argument, whichever way it is used first
+                Found::Arg(a) => match &a.k {
+                    ScK::Arg { bd: ArgBd::ByName { lazy: Some(l), cache, stable, rec, .. }, .. } => {
+                        if !*stable {
+                            self.unstable = true;
+                        }
+                        self.rec_seen |= *rec;
+                        Some(Comp::by_name(l.clone(), *cache, false))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            Res::Def(d) => {
+                // a definition that is a function constructor: `f[x \in S] == e`
+                let d = d.resolved();
+                let body = d.body.get()?;
+                if d.builtin.get().is_some() || d.inst.is_some() || !d.params.is_empty() || !matches!(body.e, E::FnDef { .. }) {
+                    return None;
+                }
+                let level = crate::modules::def_level(d);
+                if level >= 2 {
+                    // (what reads the next state is left to the tree-walker, see `fallback`)
+                    return None;
+                }
+                if level == 0 {
+                    // a constant: the tree-walker evaluates it once and keeps the value on the definition
+                    return Some(Box::new(move |cx| {
+                        if let Some(v) = d.cache.borrow().as_ref() {
+                            return Ok(v.clone());
+                        }
+                        cx.fallbacks.set(cx.fallbacks.get() + 1);
+                        cx.ev.eval_lazy(f, &None)
+                    }));
+                }
+                self.fn_pt(body);
+                Some(Box::new(move |_| Ok(Value::LazyFcn(LazyFcn::new(body, None)))))
+            }
+            _ => None,
+        }
+    }
+    /// The `lazy` of a by-name binding of `a`: set when a use as the function of `f[x]` evaluates
+    /// something else than an ordinary use.
+    fn lazy_arg(&mut self, a: N, sc: &Rc<Sc>) -> Option<Rc<CE>> {
+        self.lazy_operand(a, sc).map(Rc::new)
+    }
+
+    /// Compiles the function constructor `fd` for application (`FnPt`), unless it is recursive.
+    fn fn_pt(&mut self, fd: N) {
+        let E::FnDef { bounds, body, is_rec, .. } = &fd.e else { return };
+        let id = fd as *const Node as usize;
+        if is_rec.get() || self.fnpts.borrow().contains_key(&id) || bounds.iter().any(|b| b.set.is_none() || (b.names.is_none() && b.tuple.is_none())) {
+            return;
+        }
+        let pt = Rc::new(FnPt { sets: OnceCell::new(), pats: OnceCell::new(), body: OnceCell::new(), nslots: Cell::new(0), pool: RefCell::new(vec![]) });
+        // (noted before its parts are compiled: they may apply the function again, through another one)
+        self.fnpts.borrow_mut().insert(id, pt.clone());
+        let saved = self.enter_fn();
+        let root = Rc::new(Sc { k: ScK::Root(None), next: None });
+        let sets: Vec<CE> = bounds.iter().map(|b| self.expr(b.set.as_ref().unwrap(), &root)).collect();
+        let mut inner = root;
+        let mut pats = vec![];
+        for (i, b) in bounds.iter().enumerate() {
+            let names = b.tuple.as_ref().or(b.names.as_ref()).unwrap();
+            let slots: Vec<usize> = names.iter().map(|_| self.slot()).collect();
+            for (nm, s) in names.iter().zip(&slots) {
+                inner = push(&inner, ScK::Slot { name: *nm, slot: *s });
+            }
+            pats.push((i, if b.tuple.is_some() { Pat::Tuple(slots) } else { Pat::Names(slots) }));
+        }
+        let b = self.expr(body, &inner);
+        pt.nslots.set(self.nslots);
+        self.leave_fn(saved);
+        let _ = (pt.sets.set(sets), pt.pats.set(pats), pt.body.set(b));
+    }
+    /// Starts compiling code that runs in a frame of its own; `leave_fn` goes back to the caller's.
+    fn enter_fn(&mut self) -> (usize, Vec<usize>, Vec<usize>, bool) {
+        (std::mem::replace(&mut self.nslots, 0), std::mem::take(&mut self.stack), std::mem::take(&mut self.cache_slots), std::mem::replace(&mut self.unstable, false))
+    }
+    fn leave_fn(&mut self, saved: (usize, Vec<usize>, Vec<usize>, bool)) {
+        (self.nslots, self.stack, self.cache_slots, self.unstable) = saved;
+    }
+
     /// The compiled body of a LET definition without parameters (compiled once, on first use).
-    fn let_value(&mut self, def_sc: &Rc<Sc>, head: &Rc<Sc>) -> Option<CE> {
+    /// `n`, `sc`: the use being compiled.
+    fn let_value(&mut self, n: N, sc: &Rc<Sc>, def_sc: &Rc<Sc>, head: &Rc<Sc>) -> Option<CE> {
         if let ScK::Let { d, cache, ce, .. } = &def_sc.k {
             if !d.params.is_empty() {
                 return None;
@@ -1118,17 +1333,38 @@ impl Comp {
                 }
                 self.stack.push(id);
                 let was = std::mem::replace(&mut self.unstable, false);
+                let was_rec = std::mem::replace(&mut self.rec_seen, false);
                 let body = self.expr(&d.body, head);
                 let stable = !self.unstable;
                 self.unstable |= was;
+                let rec = self.rec_seen;
+                self.rec_seen |= was_rec;
                 self.stack.pop();
-                *ce.borrow_mut() = Some((Rc::new(body), stable));
+                *ce.borrow_mut() = Some((Rc::new(body), stable, rec));
             }
-            let (c, stable) = ce.borrow().as_ref().unwrap().clone();
+            let (c, stable, rec) = ce.borrow().as_ref().unwrap().clone();
             if !stable {
                 self.unstable = true;
             }
-            return Some(Comp::by_name(c, if stable { Some(*cache) } else { None }));
+            self.rec_seen |= rec;
+            let by_name = Comp::by_name(c, if stable { Some(*cache) } else { None }, false);
+            if !crate::modules::let_closed(d) {
+                return Some(by_name);
+            }
+            // A closed constant: the tree-walker keeps its value on the definition after the first
+            // evaluation, when it can (`force_let`). It is asked once, and the value taken from there.
+            let d = *d;
+            let first = fb(n, sc);
+            let asked = Cell::new(false);
+            return Some(Box::new(move |cx| {
+                if let Some(v) = d.cval.borrow().as_ref() {
+                    return Ok(v.clone());
+                }
+                if !asked.replace(true) {
+                    return first(cx);
+                }
+                by_name(cx)
+            }));
         }
         None
     }
@@ -1246,14 +1482,20 @@ impl Comp {
                                 let v = v.clone();
                                 Box::new(move |_| Ok(v.clone()))
                             }
-                            ScK::Arg { bd: ArgBd::ByName { ce, cache, stable }, .. } => {
+                            ScK::Arg { bd: ArgBd::ByName { ce, lazy, cache, stable, rec }, .. } => {
                                 if !*stable {
                                     self.unstable = true;
                                 }
-                                Comp::by_name(ce.clone(), *cache)
+                                self.rec_seen |= *rec;
+                                Comp::by_name(ce.clone(), *cache, lazy.is_some())
                             }
                             _ => self.fallback(n, sc),
                         },
+                        Found::Param { idx, slot } if args.is_empty() => {
+                            // (the argument is the caller's: it may call the definition again)
+                            self.rec_seen = true;
+                            Comp::param(idx, slot, false)
+                        }
                         Found::Let(def_sc, head) => {
                             let d = match &def_sc.k {
                                 ScK::Let { d, .. } => *d,
@@ -1263,7 +1505,7 @@ impl Comp {
                                 if !args.is_empty() {
                                     return self.fallback(n, sc);
                                 }
-                                match self.let_value(&def_sc, &head) {
+                                match self.let_value(n, sc, &def_sc, &head) {
                                     Some(ce) => ce,
                                     None => self.fallback(n, sc),
                                 }
@@ -1670,6 +1912,31 @@ impl Comp {
                 })
             }
             E::FnApp { f, args } => {
+                if let Some(fce) = self.lazy_operand(f, sc) {
+                    let args: Vec<CE> = args.iter().map(|a| self.expr(a, sc)).collect();
+                    let pts = self.fnpts.clone();
+                    let last: RefCell<Option<(usize, Rc<FnPt>)>> = RefCell::new(None);
+                    return Box::new(move |cx| {
+                        let fv = fce(cx)?;
+                        let arg = if args.len() == 1 {
+                            args[0](cx)?
+                        } else {
+                            let mut t = Vec::with_capacity(args.len());
+                            for a in &args {
+                                t.push(a(cx)?);
+                            }
+                            Value::Tuple(TupleV::rc(t))
+                        };
+                        let v = match &fv {
+                            Value::LazyFcn(lf) => apply_lazy(cx, lf, &arg, &pts, &last)?,
+                            _ => cx.ev.apply_fcn(&fv, &arg, Some(n))?,
+                        };
+                        if let Value::LazyFcn(lf) = &v {
+                            return lf.force(cx.ev);
+                        }
+                        Ok(v)
+                    });
+                }
                 if !self.operand_ok(f, sc) {
                     return self.fallback(n, sc);
                 }
@@ -1758,6 +2025,9 @@ impl Comp {
             _ => return self.fallback(n, sc),
         };
         let id = d as *const Def as usize;
+        if let Some(ce) = self.rec_call(d, body, args, sc) {
+            return ce;
+        }
         if self.stack.contains(&id) || self.stack.len() > 40 {
             return self.fallback(n, sc);
         }
@@ -1779,13 +2049,80 @@ impl Comp {
         match self.bind_args(&d.params, args, root, sc) {
             Some((inner, clear)) => {
                 self.stack.push(id);
+                let was_rec = std::mem::replace(&mut self.rec_seen, false);
                 let b = self.expr(body, &inner);
+                let rec = self.rec_seen;
+                self.rec_seen |= was_rec;
                 self.stack.pop();
                 self.keep_shape(&clear);
-                with_clear(clear, b)
+                with_clear(clear, if rec && !d.params.is_empty() { counted(b) } else { b })
             }
             None => self.fallback(n, sc),
         }
+    }
+
+    /// The function for the recursive definition `d` (`RecFn`). None: `d` is not recursive, or is not
+    /// one that can be compiled so.
+    fn rec_fn(&mut self, d: &'static Def, body: N) -> Option<Rc<RecFn>> {
+        let id = d as *const Def as usize;
+        if let Some(f) = self.recs.get(&id) {
+            return f.clone();
+        }
+        let reaches = |d| *self.reaches.borrow_mut().entry(id).or_insert_with(|| recursive(d));
+        if d.params.is_empty() || d.params.iter().any(|p| p.arity != 0) || !reaches(d) || !primeless(body, &mut HashSet::new()) {
+            self.recs.insert(id, None);
+            return None;
+        }
+        let f = Rc::new(RecFn { body: OnceCell::new(), nslots: Cell::new(0), pool: RefCell::new(vec![]) });
+        // (noted before the body is compiled, for the calls inside it)
+        self.recs.insert(id, Some(f.clone()));
+        let saved = self.enter_fn();
+        let mut inner = Rc::new(Sc { k: ScK::Root(None), next: None });
+        for (idx, p) in d.params.iter().enumerate() {
+            let (slot, thunk) = (self.slot(), self.slot());
+            inner = push(&inner, ScK::Param { name: p.name, idx, slot, thunk });
+        }
+        let b = self.expr(body, &inner);
+        f.nslots.set(self.nslots);
+        self.leave_fn(saved);
+        let _ = f.body.set(b);
+        Some(f)
+    }
+    /// A call of a recursive definition (`RecFn`). None: `d` is not compiled as a function, or the
+    /// arguments are not ones a call can take (the caller then inlines `d` once, as any definition).
+    fn rec_call(&mut self, d: &'static Def, body: N, args: &'static [Node], sc: &Rc<Sc>) -> Option<CE> {
+        if args.len() != d.params.len() || args.iter().any(|a| matches!(a.e, E::Lambda { .. })) {
+            return None;
+        }
+        let f = self.rec_fn(d, body)?;
+        let was = std::mem::replace(&mut self.unstable, false);
+        let cargs: Vec<CallArg> = args.iter().map(|a| CallArg { node: a, ce: self.expr(a, sc), lazy: self.lazy_arg(a, sc) }).collect();
+        // (an argument that depends on the next state has no one value to keep for the call)
+        let stable = !self.unstable;
+        self.unstable |= was;
+        if !stable {
+            return None;
+        }
+        self.rec_seen = true;
+        // the tree-walker evaluates a string literal when it binds the parameter (see `PreOp::Intern`)
+        let strs: Vec<N> = args.iter().filter(|a| matches!(a.e, E::Str(..))).collect();
+        let call = Call { args: cargs, sc: sc.clone() };
+        Some(Box::new(move |cx| {
+            for a in &strs {
+                if let E::Str(s, id) = &a.e {
+                    cx.ev.str_node(s, id);
+                }
+            }
+            let Some(body) = f.body.get() else { return bail() };
+            let cd = enter_def(cx)?;
+            let frame = f.frame();
+            let r = body(&Cx { f: &frame, call: Some((&call, cx)), ..*cx });
+            cx.ev.call_depth.set(cd - 1);
+            if r.is_ok() {
+                f.release(frame);
+            }
+            r
+        }))
     }
 
     fn builtin(&mut self, n: N, d: &'static Def, bi: &'static Builtin, args: &'static [Node], sc: &Rc<Sc>) -> CE {
@@ -2152,6 +2489,22 @@ impl Comp {
                         out.push(c(cx)?);
                     }
                     Ok(Value::Tuple(TupleV::rc(out)))
+                })
+            }
+            K::Cross => {
+                let nfb = self.nfb;
+                let ces: Vec<CE> = a.iter().map(|x| self.expr(x, sc)).collect();
+                if self.nfb > nfb + 1 {
+                    // (several parts for the tree-walker: the product is, in one piece, so that a plan is
+                    // not judged on more fallbacks than it would otherwise have, see `Usage`)
+                    return self.fallback(n, sc);
+                }
+                Box::new(move |cx| {
+                    let mut sets = Vec::with_capacity(ces.len());
+                    for c in &ces {
+                        sets.push(as_set(c(cx)?)?);
+                    }
+                    Ok(Value::Set(Rc::new(SetV::new(SetK::Cross(sets)))))
                 })
             }
             K::Domain => {
@@ -3129,6 +3482,141 @@ fn with_clear(clear: Vec<PreOp>, body: CE) -> CE {
     })
 }
 
+/// Enters an application of a definition with parameters, as the tree-walker counts them (`apply_def`):
+/// the depth now. Fails at `DEPTH_MAX`, and when the stack is nearly used up.
+#[inline]
+fn enter_def(cx: &Cx) -> R<u32> {
+    let cd = cx.ev.call_depth.get() + 1;
+    if cd > DEPTH_MAX {
+        return bail();
+    }
+    if cd & 63 == 0 {
+        check_stack()?;
+    }
+    cx.ev.call_depth.set(cd);
+    Ok(cd)
+}
+/// The body of an inlined definition from which a recursive definition may be called.
+fn counted(body: CE) -> CE {
+    Box::new(move |cx| {
+        let cd = enter_def(cx)?;
+        let r = body(cx);
+        cx.ev.call_depth.set(cd - 1);
+        r
+    })
+}
+/// Can evaluating the body of `d` apply `d` again?
+fn recursive(d: &'static Def) -> bool {
+    fn reach(n: N, target: usize, seen: &mut HashSet<usize>) -> bool {
+        if let E::App { r, .. } = &n.e {
+            let x = match r.get() {
+                Res::Def(x) => Some(x),
+                Res::Decl(dc) => dc.subst.get(),
+                _ => None,
+            };
+            if let Some(x) = x {
+                let x = x.resolved();
+                let id = x as *const Def as usize;
+                if id == target {
+                    return true;
+                }
+                if seen.insert(id) && x.builtin.get().is_none() {
+                    if let Some(b) = x.body.get() {
+                        if reach(b, target, seen) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut r = false;
+        for_children(n, &mut |c| {
+            if !r && reach(c, target, seen) {
+                r = true;
+            }
+        });
+        r
+    }
+    match d.body.get() {
+        Some(b) => reach(b, d as *const Def as usize, &mut HashSet::new()),
+        None => false,
+    }
+}
+/// `lf[arg]` for a function that is not evaluated: by its compiled constructor (`FnPt`) when it has one
+/// and is `bare`, else by the tree-walker. `last`: the constructor this place applied last.
+fn apply_lazy(cx: &Cx, lf: &Rc<LazyFcn>, arg: &Value, pts: &FnPts, last: &RefCell<Option<(usize, Rc<FnPt>)>>) -> R<Value> {
+    let id = lf.node as *const Node as usize;
+    let mut pt = None;
+    if lf.bare() {
+        let mut l = last.borrow_mut();
+        if !matches!(&*l, Some((i, _)) if *i == id) {
+            *l = pts.borrow().get(&id).map(|p| (id, p.clone()));
+        }
+        pt = l.as_ref().map(|x| x.1.clone());
+    }
+    let parts = pt.as_ref().and_then(|p| Some((p.sets.get()?, p.pats.get()?, p.body.get()?)));
+    let (Some(pt), Some((sets, pats, body))) = (&pt, parts) else {
+        cx.fallbacks.set(cx.fallbacks.get() + 1);
+        return lf.apply(cx.ev, arg, false);
+    };
+    check_stack()?;
+    let frame = pt.pool.borrow_mut().pop().unwrap_or_else(|| StateData::blank(pt.nslots.get().max(1)));
+    let cx2 = Cx { f: &frame, call: None, ..*cx };
+    let doms = lf.doms_with(|| sets.iter().map(|s| as_set(s(&cx2)?)).collect())?;
+    let bind = |pat: &Pat, v: &Value| -> R<()> {
+        match (pat, v) {
+            (Pat::Names(slots), _) => frame.set(slots[0], v.clone()),
+            (Pat::Tuple(slots), Value::Tuple(t)) if t.len() == slots.len() => {
+                for (s, x) in slots.iter().zip(t.iter()) {
+                    frame.set(*s, x.clone());
+                }
+            }
+            _ => return bail(),
+        }
+        Ok(())
+    };
+    match &pats[..] {
+        // one name or one tuple pattern: the argument is the element of the domain
+        [(_, pat)] if matches!(pat, Pat::Tuple(_)) || matches!(pat, Pat::Names(s) if s.len() == 1) => {
+            if !doms[0].contains(arg)? {
+                return bail();
+            }
+            bind(pat, arg)?;
+        }
+        // several: a tuple with one component per name or pattern
+        _ => {
+            let Value::Tuple(t) = arg else { return bail() };
+            let mut i = 0;
+            for (si, pat) in pats {
+                let names = match pat {
+                    Pat::Names(slots) => slots.len(),
+                    Pat::Tuple(_) => 1,
+                };
+                for j in 0..names {
+                    let Some(a) = t.get(i) else { return bail() };
+                    i += 1;
+                    if !doms[*si].contains(a)? {
+                        return bail();
+                    }
+                    match pat {
+                        Pat::Names(slots) => frame.set(slots[j], a.clone()),
+                        Pat::Tuple(_) => bind(pat, a)?,
+                    }
+                }
+            }
+            if i != t.len() {
+                return bail();
+            }
+        }
+    }
+    let v = body(&cx2)?;
+    for i in 0..pt.nslots.get() {
+        frame.clear(i);
+    }
+    pt.pool.borrow_mut().push(frame);
+    Ok(v)
+}
+
 /// The scope for the context a top-level action or invariant starts from: plain values and LET
 /// definitions (an action that was split out of a LET). None when the context holds anything else, or a
 /// LET definition that may reach an operator with an effect. Also the slots to clear at each evaluation.
@@ -3267,9 +3755,11 @@ pub fn compile(model: &crate::model::Model, cache: bool) -> Plans {
     let mut plan_id: u32 = 0;
     let mut units = vec![];
     let mut actions = vec![];
+    let reaches: Rc<RefCell<std::collections::HashMap<usize, bool>>> = Default::default();
     for a in &model.actions {
         let mut seen = HashSet::new();
         let mut c = Comp::new(cache_on, plan_id);
+        c.reaches = reaches.clone();
         plan_id += 1;
         let root = if impure(a.e, &mut seen) { None } else { root_scope(&a.ctx, &mut c, &mut seen) };
         let (root, clear) = match root {
@@ -3305,6 +3795,7 @@ pub fn compile(model: &crate::model::Model, cache: bool) -> Plans {
         let mut seen = HashSet::new();
         let mut c = Comp::new(false, plan_id);
         c.held = held.to_vec();
+        c.reaches = reaches.clone();
         plan_id += 1;
         let root = if impure(p.e, &mut seen) || level_of(p.e) > 1 { None } else { root_scope(&p.ctx, &mut c, &mut seen) };
         let (root, clear) = root?;
@@ -3351,7 +3842,7 @@ impl Plans {
                 return None;
             }
         };
-        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids, out, vals: None, fpx };
+        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids, out, vals: None, fpx, call: None };
         let f0 = self.n.fallbacks.get();
         let r = (p.run)(&cx, k);
         self.rec_on.set(false);
@@ -3370,7 +3861,7 @@ impl Plans {
     pub fn build_recipe(&self, ev: &Evaluator, r: &sc_::Recipe, cur: &[crate::hashcons::Id], nv: usize, row: &mut Vec<crate::hashcons::Id>) -> bool {
         let Some(t) = &self.cache else { return false };
         let t = t.borrow();
-        let cx = Cx { ev, f: &self.blank, cur: &self.blank, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids: cur, out: None, vals: None, fpx: None };
+        let cx = Cx { ev, f: &self.blank, cur: &self.blank, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids: cur, out: None, vals: None, fpx: None, call: None };
         row.clear();
         row.extend_from_slice(&cur[..nv]);
         build_puts(&t, &cx, cur, r.puts(), r.n, row).is_some()
@@ -3392,7 +3883,7 @@ impl Plans {
         if self.cache.is_none() || cur_ids.len() < nv {
             return None;
         }
-        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids, out: Some(out), vals: Some(vals), fpx };
+        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids, out: Some(out), vals: Some(vals), fpx, call: None };
         let f0 = self.n.fallbacks.get();
         let mut path = Path::new();
         let mut bids = SmallIds::new();
@@ -3422,7 +3913,7 @@ impl Plans {
                 return None;
             }
         };
-        let cx = Cx { ev, f: &p.frame, cur: s, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids: &[], out: None, vals: None, fpx: None };
+        let cx = Cx { ev, f: &p.frame, cur: s, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids: &[], out: None, vals: None, fpx: None, call: None };
         let f0 = self.n.fallbacks.get();
         let r = (p.run)(&cx);
         p.use_.note(self.n.fallbacks.get() - f0);

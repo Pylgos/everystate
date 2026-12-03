@@ -354,6 +354,41 @@
   "generated": 3,
   "distinct": 3
  },
+ "recursive-operators": {
+  "exit": 0,
+  "generated": 65,
+  "distinct": 34
+ },
+ "recursive-operator-reads-in-the-step-cache": {
+  "exit": 0,
+  "generated": 1019,
+  "distinct": 194
+ },
+ "recursive-operator-error-outside-the-domain": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "recursive-operator-error-wrong-number-of-arguments": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-error-not-a-boolean": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "function-parameter-applied-and-used-whole": {
+  "exit": 0,
+  "generated": 5,
+  "distinct": 4
+ },
+ "function-of-the-next-state-as-an-argument": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 2
+ },
  "issue43-invariant-in-invariant-later-fails": {
   "exit": 12,
   "generated": 23,

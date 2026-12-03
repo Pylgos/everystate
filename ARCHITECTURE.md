@@ -266,6 +266,20 @@ assigns which variable is decided once. Three rules keep it equal to the tree-wa
 A plan that falls back more than four times per evaluation over its first 512 evaluations is switched off
 (`Usage`). `EVERYSTATE_EVAL=tree` turns compilation off.
 
+A definition that can reach itself cannot be inlined. Its body is compiled once, as a function with a
+frame of its own (`RecFn`, `rec_call`): a call takes a frame from a pool and leaves its arguments
+unevaluated, and a use of a parameter evaluates the argument in the caller's frame the first time and keeps
+the value in a slot, which is what the tree-walker's thunks do. The depth is counted in the tree-walker's
+counter (`enter_def`, and `counted` around the inlined definitions on the way to such a call), and a
+compiled call gives up a hundred levels before the limit, so that the tree-walker decides and words what
+happens at the limit. A function-valued operand of `f[x]` that is a parameter, or a definition whose
+body is a function constructor, is not built: it stays a `LazyFcn`, as in the tree-walker, and is applied
+point by point by a compiled copy of the constructor's body where it has no context (`FnPt`, `apply_lazy`).
+Such a function is the value of `f` in `f[x]` only: any other use of the parameter evaluates the argument
+in full (`by_name` with `whole`), and a definition that reads the next state is left to the tree-walker.
+The value of a closed constant `LET` definition is asked of the tree-walker once and kept on the definition
+(`cval`), as the tree-walker keeps it.
+
 A compiled field read `r.f` remembers where `f` was in the record it read last and looks there first; the
 names are scanned only when a record with other fields comes by. (A binary search over the sorted names
 measured slower than the scan for records of up to 32 fields.)

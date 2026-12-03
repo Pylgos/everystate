@@ -314,6 +314,20 @@ impl LazyFcn {
     fn is_rec(&self) -> bool {
         matches!(&self.node.e, E::FnDef { is_rec, .. } if is_rec.get())
     }
+    /// The function is its constructor alone, outside any binding: no context, no EXCEPT on top. (Then
+    /// the node says all there is to say about it, and compiled code may apply it: `compile::FnPt`.)
+    pub fn bare(&self) -> bool {
+        self.ctx.is_none() && self.over.is_empty()
+    }
+    /// The domain sets, one per bound, evaluated by `eval` the first time (as `bind` does).
+    pub fn doms_with(&self, eval: impl FnOnce() -> R<Vec<Rc<SetV>>>) -> R<Rc<Vec<Rc<SetV>>>> {
+        if let Some(d) = self.doms.borrow().as_ref() {
+            return Ok(d.clone());
+        }
+        let d = Rc::new(eval()?);
+        *self.doms.borrow_mut() = Some(d.clone());
+        Ok(d)
+    }
     pub fn show(self: &Rc<Self>, ev: &Evaluator) -> String {
         match self.force(ev) {
             Ok(Value::LazyFcn(_)) => "<lazy function>".to_string(),
