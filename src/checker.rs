@@ -795,6 +795,10 @@ pub struct Checker<'a> {
     /// Safety-shaped temporal properties, checked as each state is expanded (liveness.rs, `Onfly`); None
     /// when the model has none, which is all other models pay (one test per expanded state).
     pub(crate) onfly: Option<Box<crate::liveness::Onfly>>,
+    /// Temporal properties whose predicates are evaluated as each state is expanded (liveness.rs,
+    /// `LiveBits`): the graph is recorded there with their values, not in `steps`, and the states are
+    /// released as in `lean`.
+    pub(crate) bits: Option<Box<crate::liveness::LiveBits>>,
     /// what a periodic check found while the parallel search was merging a level
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) live_hit: Option<CheckResult>,
@@ -955,6 +959,7 @@ impl<'a> Checker<'a> {
             live: None,
             live_next: usize::MAX,
             onfly: None,
+            bits: None,
             live_hit: None,
             #[cfg(not(target_arch = "wasm32"))]
             par: None,
@@ -1341,7 +1346,8 @@ impl<'a> Checker<'a> {
     /// will ask the set for it.
     #[inline]
     pub(crate) fn set_id(&self) -> u32 {
-        if self.lean { 0 } else { self.states.len() as u32 }
+        // (a recorded graph names the state every step leads to)
+        if self.lean && !self.opts.record_graph { 0 } else { self.states.len() as u32 }
     }
     /// The level of state `i` (1: an initial state).
     pub fn level_of(&self, i: usize) -> u32 {
@@ -2092,6 +2098,63 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// State `id`, which was released (`lean`), found again: the states on the search's way to it, as
+    /// `rebuild_trace` finds them. `memo`: the states found again so far.
+    pub(crate) fn state_again(&self, id: usize, memo: &mut std::collections::HashMap<u32, StateRef>) -> R<StateRef> {
+        if let Some(s) = memo.get(&(id as u32)) {
+            return Ok(s.clone());
+        }
+        let mut tr = self.trace_to(id);
+        for t in tr.iter_mut() {
+            if let Some(s) = memo.get(&(t.id as u32)) {
+                t.state = s.clone();
+            }
+        }
+        // (the search may go on after this: what it counts stays as it is)
+        let extra = self.ev.extra_generated.get();
+        let r = self.rebuild_trace(&mut tr);
+        self.ev.extra_generated.set(extra);
+        r?;
+        for t in &tr {
+            memo.insert(t.id as u32, t.state.clone());
+        }
+        Ok(tr.pop().unwrap().state)
+    }
+    /// The state that step number `place` of state `from` leads to, of its steps inside the model in
+    /// the order the search takes them.
+    pub(crate) fn step_again(&self, from: &StateRef, place: usize) -> R<StateRef> {
+        let m = self.model;
+        let (mut succs, mut acts) = (vec![], vec![]);
+        let extra = self.ev.extra_generated.get();
+        let r = self.successors(from, &mut succs, &mut acts);
+        self.ev.extra_generated.set(extra);
+        r?;
+        let mut k = 0;
+        'next: for t in &succs {
+            for c in &m.constraints {
+                if !self.eval_pred(c, t, None)? {
+                    continue 'next;
+                }
+            }
+            for c in &m.action_constraints {
+                if !self.eval_pred(c, from, Some(t))? {
+                    continue 'next;
+                }
+            }
+            if k == place {
+                return Ok(t.clone());
+            }
+            k += 1;
+        }
+        Err(Box::new(Fail::Check { status: "error", message: "a step of the state graph was not found again".into() }))
+    }
+    /// Taking the steps of the search again gives the same states and has no effect, and nothing
+    /// reads the states the search has left behind: a state that was released can be found again.
+    pub(crate) fn can_take_again(&self) -> bool {
+        let m = self.model;
+        self.ext.is_none() && self.tlog.is_none() && preds_of(m).iter().all(|p| crate::compile::same_again(p.e)) && m.actions.iter().all(|a| crate::compile::same_again(a.e))
+    }
+
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
         let mut r = self.search(events);
         self.ev.trace_at.take();
@@ -2124,11 +2187,12 @@ impl<'a> Checker<'a> {
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
         self.idmode = self.is_flat() && !parallel && self.ext.is_none() && self.tlog.is_none();
-        self.rows = self.opts.record_graph && self.ext.is_none();
+        self.rows = self.opts.record_graph && self.ext.is_none() && self.bits.is_none();
         let props = !m.implied_actions.is_empty();
         // (the steps of a trace are taken again only when that can have no effect, and the states are
         // all kept when something reads them later: the recorded graph of temporal properties and -dump)
-        self.lean = !self.opts.record_graph
+        self.lean = self.bits.is_some()
+            || !self.opts.record_graph
             && !self.steps.keeps_real()
             && self.ext.is_none()
             && self.tlog.is_none()
@@ -2162,6 +2226,10 @@ impl<'a> Checker<'a> {
         let mut stepbuf = StateData::blank(nv);
         let mut row_fps: Vec<Option<u64>> = vec![];
         let record = self.opts.record_graph;
+        // with `bits`: the states the steps of the state being expanded lead to, when the steps are
+        // told apart by them
+        let mut step_states: Vec<StateRef> = vec![];
+        let keep_steps = self.bits.as_ref().is_some_and(|b| b.real || cfg!(debug_assertions));
         let ev = self.ev;
         self.last_progress = ev.host.borrow().now_ms();
         if m.inits.is_empty() {
@@ -2181,7 +2249,9 @@ impl<'a> Checker<'a> {
                 self.sync_stats();
                 // the check reads the expanded states, which the parallel search may hold as bytes only
                 #[cfg(not(target_arch = "wasm32"))]
-                crate::par::materialize_upto(self, sid);
+                if self.bits.is_none() {
+                    crate::par::materialize_upto(self, sid);
+                }
                 if let Some(r) = crate::liveness::periodic(self, events) {
                     return r;
                 }
@@ -2221,9 +2291,10 @@ impl<'a> Checker<'a> {
             } else {
                 self.states[sid].clone()
             };
-            if record {
+            if record && self.bits.is_none() {
                 self.steps.begin(sid);
             }
+            step_states.clear();
             let lvl = self.level_of(sid);
             self.cur_level = lvl;
             self.sync_stats();
@@ -2463,7 +2534,17 @@ impl<'a> Checker<'a> {
                                 id = ex as i64;
                             }
                         }
-                        if record {
+                        if let Some(b) = &mut self.bits {
+                            // (the class of the step: see `LiveBits`)
+                            let before = if b.real && b.seen.seen(id as u64) { (0..b.to.len()).find(|&i| b.to[i] == id as u32 && crate::liveness::same_state(&step_states[i], &t)) } else { None };
+                            let class = if b.real { before.unwrap_or(b.to.len()) } else { 0 };
+                            b.to.push(id as u32);
+                            b.act.push(ai as u32);
+                            b.aux.push(b.plan.step_word(&s, &t, ai) | class as u64);
+                            if keep_steps {
+                                step_states.push(t.clone());
+                            }
+                        } else if record {
                             self.steps.push(id as u32, ai as u32);
                             self.steps.push_real(|| t.clone());
                         }
@@ -2535,6 +2616,15 @@ impl<'a> Checker<'a> {
                 r.trace = Some(self.trace_to(sid));
                 r.also = also;
                 return r;
+            }
+            if let Some(mut b) = self.bits.take() {
+                // state `sid` is expanded: the predicates of the temporal properties in it and on its
+                // steps (par.rs: the workers evaluate them, the merge makes the same call)
+                #[cfg(debug_assertions)]
+                b.plan.verify(self, &s, &step_states, &b.act, &b.aux);
+                b.plan.eval_state(self, &s, &mut b.row);
+                b.state_done(sid);
+                self.bits = Some(b);
             }
             if self.lean {
                 if idmode {

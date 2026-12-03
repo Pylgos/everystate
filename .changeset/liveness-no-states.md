@@ -1,0 +1,5 @@
+---
+"everystate": patch
+---
+
+Checking temporal properties no longer keeps the states in memory where it does not need them. When the fairness conditions are `WF_v` or `SF_v` of actions of the next-state relation (with `v` a tuple of variables) and the properties are built from state predicates, the search now evaluates those predicates in each state it expands and reads the fairness conditions off its own steps, as TLC does, and lets the states go as a check of invariants does. On a model of 262,144 states with a VIEW whose states each carry 200 numbers they do not share, four workers peak at about 270 MB instead of 1,260 MB (TLC with its default heap: 1,538 MB) and finish in about 2 s instead of 9.5 s; with one worker it is 2.8 s instead of 5.5 s, in 140 MB instead of 1,141 MB. Verdicts, counts and counterexamples are unchanged. Properties with an action formula of their own (`[]<><<A>>_v`), fairness of an action that is not part of the next-state relation, fairness together with a CONSTRAINT, properties of the form `P => F`, `-dump` and a state store are checked on kept states as before.

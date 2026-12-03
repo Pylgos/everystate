@@ -161,4 +161,10 @@ export const cases = [
   ...[['truncated-input', 'FromCBOR(<<130, 1>>) = <<1>>'], ['unknown-model-value', 'FromCBOR(<<216, 39, 97, 113>>) = 1'], ['duplicate-set-element', 'FromCBOR(<<217, 1, 2, 130, 1, 24, 1>>) = {1}'],
     ['float', 'FromCBOR(<<249, 0, 0>>) = 0'], ['infinite-set', 'ToCBOR(Nat) = <<>>'], ['missing-file', 'CBORDeserialize("no-such-file.cbor") = 0']]
     .map(([n, e]) => ({ name: 'issue53-cbor-' + n, cfg: '', tla: m('T', 'Naturals, CBOR', 'ASSUME ' + e) })),
+  // issue 101: temporal properties checked without the states where the steps of the search decide the
+  // fairness conditions, and on kept states where they do not (see the module): every way of writing the
+  // fairness, with every kind of property, alone, under a VIEW and under a CONSTRAINT
+  ...['Spec', 'PerProc', 'PerAction', 'Strong', 'Whole', 'Mixed', 'Let', 'Other'].flatMap(spec => ['Live', 'Some', 'Often', 'Settles', 'Enters'].flatMap(prop =>
+    [['', ''], ['-view', 'VIEW V\n'], ['-constraint', 'CONSTRAINT Few\n']].map(([n, extra]) => ({ name: `issue101-${spec}-${prop}${n}`.toLowerCase(), file: 'Issue101.tla',
+      cfg: `SPECIFICATION ${spec}\nCONSTANT N = 3\nINVARIANT Mutex\nPROPERTY ${prop}\n${extra}` })))),
 ];

@@ -147,8 +147,8 @@ simulation and `conform` run on one thread, and the WebAssembly build is single-
 ## Keeping the states in SQLite
 
 A safety check already keeps little per state in memory (see [Speed](#speed)). What still stays there
-is the values that states share and, with temporal properties, `-dump`, or a specification that prints
-or sets TLC registers, every state. A state store keeps the states in a SQLite database instead;
+is the values that states share and, with `-dump`, a specification that prints or sets TLC registers,
+or temporal properties that need the states (see [Speed](#speed)), every state. A state store keeps the states in a SQLite database instead;
 verdict, counts, depth and counterexample are the same.
 
 ```sh
@@ -357,11 +357,16 @@ the method are in [BENCHMARK.md](BENCHMARK.md).
 Memory: a safety check does not keep a state once it has been expanded, so beyond the values that
 states share it holds 40 to 65 bytes per distinct state (the fingerprint twice, the parent and the
 action), with any number of workers: 732 MB for a 14-million-state model. A counterexample's states
-are found again by taking its steps. With temporal properties or `-dump` the states and the graph
-are all in memory, in a compact form: a state is four bytes per variable, with every distinct value
-of a variable kept once, and a step of the graph is eight bytes. The check of the properties itself
-holds the product of the graph and the properties' automaton for one branch at a time, which is then
-the larger part. A model of 482,756 states with large states (vector clocks, a set of messages, a
+are found again by taking its steps. With temporal properties the graph is in memory (eight bytes
+a step) and, like TLC, the truth values of the properties' predicates, which the search evaluates in
+every state it expands; the states are then not kept either. That holds when the fairness conditions
+are `WF_v` or `SF_v` of actions of the next-state relation with `v` a tuple of variables, the
+properties are built from state predicates and are not of the form `P => F` (a condition on the
+initial state), and the model has no CONSTRAINT beside fairness: the steps of the search then say
+where each action is enabled and taken. Otherwise, and with `-dump`,
+the states are all in memory too, in a compact form: a state is four bytes per variable, with every
+distinct value of a variable kept once. The check of the properties itself holds the product of the
+graph and the properties' automaton for one branch at a time, which is then the larger part. A model of 482,756 states with large states (vector clocks, a set of messages, a
 history per node) and two properties peaks at 160 MB with one worker and 236 MB with four; one of
 1,267,765 small states, 6.5 million steps and six branches at 662 MB and 727 MB. The states of a
 specification that reads `TLCExt!Trace` are kept in memory as well.
