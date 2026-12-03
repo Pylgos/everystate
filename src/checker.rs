@@ -581,17 +581,29 @@ impl IdStore {
             }
         }
     }
-    fn push_values(&mut self, vals: &[Value]) {
-        use crate::hashcons::NOT_INTERNED;
+    pub(crate) fn push_values(&mut self, vals: &[Value]) {
         for v in &vals[..self.nv] {
-            match crate::hashcons::id(v) {
-                Some(x) => self.ids.push(x),
-                None => {
-                    self.opaque.push(v.clone());
-                    self.ids.push(NOT_INTERNED + (self.opaque.len() - 1) as u32);
-                }
+            self.push_value(v);
+        }
+    }
+    /// Appends one variable of a row; its id, unless the value cannot be interned.
+    #[inline]
+    pub(crate) fn push_value(&mut self, v: &Value) -> Option<crate::hashcons::Id> {
+        use crate::hashcons::NOT_INTERNED;
+        let x = crate::hashcons::id(v);
+        match x {
+            Some(x) => self.ids.push(x),
+            None => {
+                self.opaque.push(v.clone());
+                self.ids.push(NOT_INTERNED + (self.opaque.len() - 1) as u32);
             }
         }
+        x
+    }
+    /// Appends one variable of a row, by the id of its value.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_id(&mut self, x: crate::hashcons::Id) {
+        self.ids.push(x);
     }
     /// The fingerprint terms of the state whose row is `row` (as `Checker::parent_terms` gets them from
     /// its values).
@@ -613,8 +625,87 @@ impl IdStore {
         use crate::hashcons::NOT_INTERNED;
         crate::hashcons::with_ids(|ids| row.iter().map(|&x| if x >= NOT_INTERNED { self.opaque[(x - NOT_INTERNED) as usize].clone() } else { ids.value(x) }).collect())
     }
-    fn state(&self, i: usize) -> StateRef {
+    pub(crate) fn state(&self, i: usize) -> StateRef {
         StateData::new(self.values(self.row(i)))
+    }
+    /// Makes `st` state `i` (`StateData::refill_with`: for a state nothing else holds on to).
+    fn refill(&self, i: usize, st: &StateData) {
+        use crate::hashcons::NOT_INTERNED;
+        let row = self.row(i);
+        crate::hashcons::with_ids(|ids| st.refill_with(|v| v.extend(row.iter().map(|&x| if x >= NOT_INTERNED { self.opaque[(x - NOT_INTERNED) as usize].clone() } else { ids.value(x) }))));
+    }
+    /// The number of states whose rows were pushed (the released ones included).
+    pub(crate) fn count(&self) -> usize {
+        self.base + if self.nv == 0 { 0 } else { self.ids.len() / self.nv }
+    }
+}
+
+/// The recorded state graph: the steps of every expanded state, in the order the search took them,
+/// in flat arrays (a vector per state costs more than the steps it holds). States are expanded in the
+/// order of their numbers, so the steps of state `i` are those from `start[i]` to `start[i + 1]` (to
+/// the end for the state expanded last); a state that is not expanded yet has no steps.
+#[derive(Default)]
+pub struct Steps {
+    start: Vec<usize>,
+    to: Vec<u32>,
+    act: Vec<u32>,
+    /// the real successor state of each step, as a row of ids (only with VIEW/SYMMETRY + liveness)
+    real: Option<IdStore>,
+}
+impl Steps {
+    /// State `sid` is about to be expanded: the steps pushed from here on are its steps.
+    #[inline]
+    pub(crate) fn begin(&mut self, sid: usize) {
+        assert_eq!(self.start.len(), sid, "the state graph is recorded in the order of the states");
+        self.start.push(self.to.len());
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, to: u32, act: u32) {
+        self.to.push(to);
+        self.act.push(act);
+    }
+    /// (with `keep_real`: once for every step, after `push`)
+    #[inline]
+    pub(crate) fn push_real(&mut self, t: impl FnOnce() -> StateRef) {
+        if let Some(r) = &mut self.real {
+            t().with(|v| r.push_values(v));
+        }
+    }
+    /// The real successor state of every step is kept too (`nv` variables).
+    pub(crate) fn keep_real(&mut self, nv: usize) {
+        self.real = Some(IdStore { nv, ..Default::default() });
+    }
+    pub(crate) fn keeps_real(&self) -> bool {
+        self.real.is_some()
+    }
+    pub(crate) fn clear(&mut self) {
+        self.start.clear();
+        self.to.clear();
+        self.act.clear();
+        if let Some(r) = &mut self.real {
+            *r = IdStore { nv: r.nv, ..Default::default() };
+        }
+    }
+    /// Where the steps of state `i` are in `to`, `act` and `real`.
+    #[inline]
+    pub fn of(&self, i: usize) -> std::ops::Range<usize> {
+        match self.start.get(i) {
+            Some(&a) => a..self.start.get(i + 1).copied().unwrap_or(self.to.len()),
+            None => 0..0,
+        }
+    }
+    /// The states the steps of state `i` lead to, and the actions they are steps of.
+    #[inline]
+    pub fn to(&self, i: usize) -> &[u32] {
+        &self.to[self.of(i)]
+    }
+    #[inline]
+    pub fn act(&self, i: usize) -> &[u32] {
+        &self.act[self.of(i)]
+    }
+    /// The real successor state of step `j` (a position in `of`), when those are kept.
+    pub(crate) fn real(&self, j: usize) -> Option<StateRef> {
+        self.real.as_ref().map(|r| r.state(j))
     }
 }
 
@@ -671,11 +762,8 @@ pub struct Checker<'a> {
     /// by level, so this gives every state's level (`level_of`) without a number per state.
     pub(crate) level_first: Vec<u32>,
     pub act: Vec<i32>,
-    /// recorded graph: successor ids / actions per state (if record_graph)
-    pub succ: Vec<Vec<u32>>,
-    pub succ_act: Vec<Vec<u32>>,
-    /// actual successor states per edge (only with VIEW/SYMMETRY + liveness)
-    pub succ_state: Option<Vec<Vec<StateRef>>>,
+    /// the recorded graph (if record_graph)
+    pub steps: Steps,
     pub inits: Vec<u32>,
     pub(crate) fps: FpSet,
     pub generated: u64,
@@ -724,6 +812,13 @@ pub struct Checker<'a> {
     /// the placeholder `empty` for every state.
     idmode: bool,
     pub(crate) store: IdStore,
+    /// The states of a recorded graph are all kept, and read again by the temporal properties and
+    /// `-dump`: as rows of value ids in `store` too, though the search runs on values. (A state kept as
+    /// values takes several times the memory, and one the parallel search found shares no value with
+    /// any other.) The rows are those of the first `store.count()` states, for which `states` holds
+    /// the placeholder `empty`: all states while one thread searches, and those the parallel search
+    /// has handed over (`Par::to_rows`).
+    pub(crate) rows: bool,
     /// The state store, when the states are not kept in memory (`CheckOptions::store`). `states` then
     /// holds the placeholder `empty` for every state, as in `idmode`: a new state goes to the store as
     /// bytes, and is read back to be expanded (`Stored::next`) or looked at (`state_at`). Nothing may
@@ -804,9 +899,7 @@ impl<'a> Checker<'a> {
             parent: vec![],
             level_first: vec![],
             act: vec![],
-            succ: vec![],
-            succ_act: vec![],
-            succ_state: None,
+            steps: Steps::default(),
             inits: vec![],
             fps: FpSet::new(),
             generated: 0,
@@ -835,6 +928,7 @@ impl<'a> Checker<'a> {
             flat: !opts_record && model.constraints.is_empty() && model.action_constraints.is_empty() && model.view.is_none() && model.symmetry.is_none(),
             idmode: false,
             store: IdStore { nv: model.vars.len(), ..Default::default() },
+            rows: false,
             ext,
             lean: false,
             step_memo: Default::default(),
@@ -861,6 +955,10 @@ impl<'a> Checker<'a> {
         if let Some(st) = &self.ext {
             return st.get(i).unwrap_or_else(|e| crate::store::fatal(&e));
         }
+        if i < self.store.count() {
+            // (`rows`: a state of the recorded graph)
+            return self.store.state(i);
+        }
         let s = &self.states[i];
         #[cfg(not(target_arch = "wasm32"))]
         if Rc::ptr_eq(s, &self.empty) {
@@ -869,6 +967,16 @@ impl<'a> Checker<'a> {
             }
         }
         s.clone()
+    }
+
+    /// `state_at(i)` in `st`, a state that nothing but the evaluator still holds, when state `i` is kept as
+    /// a row of the recorded graph: no state is allocated. False when it is not (`st` is as it was).
+    pub(crate) fn state_into(&self, i: usize, st: &StateData) -> bool {
+        if self.idmode || self.ext.is_some() || i >= self.store.count() {
+            return false;
+        }
+        self.store.refill(i, st);
+        true
     }
 
     pub(crate) fn sync_stats(&self) {
@@ -1501,7 +1609,8 @@ impl<'a> Checker<'a> {
                 id = nid as i64;
                 unseen = self.fps.put(fp, self.set_id()).is_none();
                 if unseen {
-                    if self.idmode {
+                    if self.idmode || self.rows {
+                        debug_assert_eq!(self.store.count(), nid);
                         s.with(|v| self.store.push_values(v));
                         self.states.push(self.empty.clone());
                     } else if let Some(st) = &mut self.ext {
@@ -1514,13 +1623,6 @@ impl<'a> Checker<'a> {
                     self.note_state(1, fp);
                     self.act.push(-1);
                     self.inits.push(nid as u32);
-                    if self.opts.record_graph {
-                        self.succ.push(vec![]);
-                        self.succ_act.push(vec![]);
-                        if let Some(ss) = &mut self.succ_state {
-                            ss.push(vec![]);
-                        }
-                    }
                     self.depth = self.depth.max(1);
                     self.init_distinct += 1;
                 }
@@ -1986,11 +2088,12 @@ impl<'a> Checker<'a> {
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
         self.idmode = self.is_flat() && !parallel && self.ext.is_none();
+        self.rows = self.opts.record_graph && self.ext.is_none();
         let props = !m.implied_actions.is_empty();
         // (the steps of a trace are taken again only when that can have no effect, and the states are
         // all kept when something reads them later: the recorded graph of temporal properties and -dump)
         self.lean = !self.opts.record_graph
-            && self.succ_state.is_none()
+            && !self.steps.keeps_real()
             && self.ext.is_none()
             && m.inits.iter().chain(&m.constraints).chain(&m.action_constraints).chain(&m.view).all(|p| crate::compile::same_again(p.e))
             && m.actions.iter().all(|a| crate::compile::same_again(a.e));
@@ -2073,9 +2176,14 @@ impl<'a> Checker<'a> {
                         return self.error(format!("The state store failed: {}", e), None);
                     }
                 }
+            } else if self.rows {
+                self.store.state(sid)
             } else {
                 self.states[sid].clone()
             };
+            if record {
+                self.steps.begin(sid);
+            }
             let lvl = self.level_of(sid);
             self.cur_level = lvl;
             self.sync_stats();
@@ -2280,6 +2388,10 @@ impl<'a> Checker<'a> {
                                 } else if let Some(st) = &mut self.ext {
                                     st.push(&t, sid as u32, ai as i32).or_else(store_failed)?;
                                     self.states.push(self.empty.clone());
+                                } else if self.rows {
+                                    debug_assert_eq!(self.store.count(), nid);
+                                    t.with(|v| self.store.push_values(v));
+                                    self.states.push(self.empty.clone());
                                 } else if self.plans.as_ref().is_some_and(|p| p.caching_now()) {
                                     // a new state keeps canonical values (`hashcons`): shared with every
                                     // other state that has them, and found by id in the step cache
@@ -2292,13 +2404,6 @@ impl<'a> Checker<'a> {
                                 self.parent.push(sid as u32);
                                 self.note_state(lvl + 1, fp);
                                 self.act.push(ai as i32);
-                                if record {
-                                    self.succ.push(vec![]);
-                                    self.succ_act.push(vec![]);
-                                    if let Some(ss) = &mut self.succ_state {
-                                        ss.push(vec![]);
-                                    }
-                                }
                                 if lvl + 1 > self.depth {
                                     self.depth = lvl + 1;
                                     ev.stats.diameter.set(self.depth as i64);
@@ -2313,11 +2418,8 @@ impl<'a> Checker<'a> {
                             }
                         }
                         if record {
-                            self.succ[sid].push(id as u32);
-                            self.succ_act[sid].push(ai as u32);
-                            if let Some(ss) = &mut self.succ_state {
-                                ss[sid].push(t.clone());
-                            }
+                            self.steps.push(id as u32, ai as u32);
+                            self.steps.push_real(|| t.clone());
                         }
                     }
                     Ok(())

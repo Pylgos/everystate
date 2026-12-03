@@ -1109,8 +1109,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
         rank(i, &mut ranks);
     }
     for s in 0..n {
-        let empty: Vec<u32> = vec![];
-        let (su, sa) = (checker.succ.get(s).unwrap_or(&empty), checker.succ_act.get(s).unwrap_or(&empty));
+        let (su, sa) = (checker.steps.to(s), checker.steps.act(s));
         for j in 0..su.len() {
             let t = su[j] as usize;
             let a = &model.actions[sa[j] as usize];
