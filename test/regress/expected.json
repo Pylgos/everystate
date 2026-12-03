@@ -533,5 +533,40 @@
   "exit": 10,
   "generated": null,
   "distinct": null
+ },
+ "invariant-of-a-state-found-on-values-holds": {
+  "exit": 0,
+  "generated": 14,
+  "distinct": 11
+ },
+ "invariant-of-a-state-found-on-values-violated": {
+  "exit": 12,
+  "generated": 7,
+  "distinct": 7
+ },
+ "invariant-of-a-state-found-on-values-interval": {
+  "exit": 12,
+  "generated": 13,
+  "distinct": 9
+ },
+ "constraint-prunes": {
+  "exit": 0,
+  "generated": 105,
+  "distinct": 26
+ },
+ "constraint-of-a-definition-with-a-quantifier": {
+  "exit": 12,
+  "generated": 6,
+  "distinct": 5
+ },
+ "constraint-cannot-be-evaluated": {
+  "exit": 255,
+  "generated": 49,
+  "distinct": 39
+ },
+ "constraint-reads-the-level": {
+  "exit": 0,
+  "generated": 156,
+  "distinct": 39
  }
 }
