@@ -80,6 +80,21 @@ fn host_write(r: Result<(), String>) -> R<()> {
         Err(e) => fail(e),
     }
 }
+/// A failure of one of TLC's Java overrides, as TLC reports it.
+fn java_err<T>(method: &str, e: &str) -> R<T> {
+    fail(format!("Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{}", method, e))
+}
+/// What Java's NoSuchFileException says of a file in a directory that is not there: the path alone.
+fn no_such_file(e: &str) -> Option<&str> {
+    e.strip_suffix(" (No such file or directory)")
+}
+/// CSVWrite and CSVWriteRecord append with java.nio's Files.write, which does not make the directory.
+fn csv_append(ev: &Evaluator, method: &str, path: &str, text: &str) -> R<()> {
+    match ev.host.borrow().append_file(path, text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(e) => java_err(method, no_such_file(&e).unwrap_or(&e)),
+    }
+}
 fn split_lines(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = text.replace("\r\n", "\n").split(['\n', '\r']).map(|s| s.to_string()).collect();
     if lines.last().map_or(false, |l| l.is_empty()) {
@@ -1927,6 +1942,7 @@ pub fn overrides() -> Vec<Ov> {
             return arg_err(1, "JsonSerialize", "sequence or record", &a[1]);
         }
         let text = to_json(ev, &a[1])?;
+        ev.host.borrow().make_parent(&path);
         host_write(ev.host.borrow().write_file(&path, text.as_bytes()))?;
         Ok(Value::Bool(true))
     }));
@@ -1941,6 +1957,7 @@ pub fn overrides() -> Vec<Ov> {
             text += &to_json(ev, x)?;
             text.push('\n');
         }
+        ev.host.borrow().make_parent(&path);
         host_write(ev.host.borrow().write_file(&path, text.as_bytes()))?;
         Ok(Value::Bool(true))
     }));
@@ -1963,7 +1980,12 @@ pub fn overrides() -> Vec<Ov> {
         }
         text += &rec.vals.iter().map(fmt).collect::<Vec<_>>().join(&delim);
         text.push('\n');
-        host_write(ev.host.borrow().append_file(&path, text.as_bytes()))?;
+        csv_append(
+            ev,
+            "public static tlc2.value.impl.Value tlc2.overrides.CSV.writeRecord(tlc2.value.impl.Value,tlc2.value.impl.StringValue,tlc2.value.impl.BoolValue,tlc2.value.impl.StringValue) throws java.io.IOException",
+            &path,
+            &text,
+        )?;
         Ok(Value::Bool(true))
     }));
     // Appends String.format(template, values printed as TLA+ values) as one line.
@@ -1975,7 +1997,7 @@ pub fn overrides() -> Vec<Ov> {
             x => return one_arg_err("CSVWrite", "sequence", x),
         };
         let text = java_format(&template, &t.iter().map(fmt).collect::<Vec<_>>())? + "\n";
-        host_write(ev.host.borrow().append_file(&path, text.as_bytes()))?;
+        csv_append(ev, "public static tlc2.value.impl.Value tlc2.overrides.CSV.write(tlc2.value.impl.StringValue,tlc2.value.impl.Value,tlc2.value.impl.StringValue) throws java.io.IOException", &path, &text)?;
         Ok(Value::Bool(true))
     }));
     v.push(("CSV", "CSVRead", 0, false, |ev, a| {
@@ -2031,6 +2053,7 @@ pub fn overrides() -> Vec<Ov> {
         // the whole value is encoded first: one that cannot be leaves the file as it was
         let mut o = vec![];
         cbor_encode(ev, "CBORSerialize", &a[1], &mut o)?;
+        ev.host.borrow().make_parent(&path);
         match ev.host.borrow().write_file(&path, &o) {
             Ok(()) => Ok(Value::Bool(true)),
             Err(e) => fail(format!("CBORSerialize could not write {}: {}.", path, e)),
@@ -2093,7 +2116,10 @@ pub fn overrides() -> Vec<Ov> {
         if !matches!(a[2], Value::Bool(false)) {
             bytes = gzip(&bytes);
         }
-        host_write(ev.host.borrow().write_file(&path, &bytes))?;
+        // (a java.io.FileOutputStream: the directory is not made)
+        if let Err(e) = ev.host.borrow().write_file(&path, &bytes) {
+            return java_err("public static final tlc2.value.IValue tlc2.overrides.IOUtils.ioSerialize(tlc2.value.IValue,tlc2.value.impl.StringValue,tlc2.value.impl.BoolValue) throws java.io.IOException", &e);
+        }
         Ok(Value::Bool(true))
     }));
     v.push(("IOUtils", "IODeserialize", 0, false, |ev, a| {
@@ -2141,7 +2167,12 @@ pub fn overrides() -> Vec<Ov> {
             if !o.is_empty() && !has("CREATE") && !has("CREATE_NEW") && !exists {
                 return Err(format!("java.nio.file.NoSuchFileException: {}", file));
             }
-            if has("APPEND") { h.append_file(&file, payload.as_bytes()) } else { h.write_file(&file, payload.as_bytes()) }
+            let done = if has("APPEND") { h.append_file(&file, payload.as_bytes()) } else { h.write_file(&file, payload.as_bytes()) };
+            // (Files.write does not make the directory)
+            done.map_err(|e| match no_such_file(&e) {
+                Some(f) => format!("java.nio.file.NoSuchFileException: {}", f),
+                None => e,
+            })
         };
         Ok(match run() {
             Ok(()) => exec_result(0, "Finish writing to the file with success!", ""),

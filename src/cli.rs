@@ -287,7 +287,12 @@ pub fn setup_error_json(e: &Fail) -> (String, i32) {
     o.push_str(",\"message\":");
     json_str(&msg, &mut o);
     o.push('}');
-    (o, if kind == "config" { 151 } else { 150 })
+    let code = match kind {
+        "config" | "real" => 151,
+        "number" => 255,
+        _ => 150,
+    };
+    (o, code)
 }
 
 struct CliEvents<'r> {
@@ -714,7 +719,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         if !json && tool {
             rep.msg(2220, 0, "Starting SANY...");
         }
-        let m = build_model(&root_name, resolve, &cfg, host.clone());
+        let m = build_model_unchecked(&root_name, resolve, &cfg, host.clone());
         if !json {
             // like SANY, say so when a PlusCal algorithm or its translation changed since it was translated
             let pcal = crate::pcal::trans::check_translations(&host, &parsed.borrow(), &root_name);
@@ -747,9 +752,9 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 return code;
             }
             return match &*e {
-                Fail::Tla(t) if t.kind == "config" => {
+                Fail::Tla(t) if t.kind == "config" || t.kind == "number" => {
                     rep.msg(1000, 1, &t.msg);
-                    finish(151)
+                    finish(if t.kind == "config" { 151 } else { 255 })
                 }
                 Fail::Tla(t) => {
                     // a semantic error as SANY prints it: under its heading, after where it is
@@ -771,6 +776,15 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     };
     if !json {
         rep.msg(2185, 0, &format!("Starting... ({})", rep.now()));
+    }
+    if let Some(t) = &model.refused {
+        let (code, exit) = if t.kind == "real" { (2244, 151) } else { (2265, 255) };
+        if json {
+            host.print(&format!("{}\n", setup_error_json(&Fail::Tla(t.clone())).0));
+            return exit;
+        }
+        rep.msg(code, 1, &t.msg);
+        return finish(exit);
     }
     if let Some(o) = &sim {
         let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, t0);
@@ -1096,6 +1110,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
             out += &format!("State {}:\n{}\n", i + 1, state_text(model, &checker.state_at(i)));
         }
         let file = if dump.file.ends_with(".dump") { dump.file.clone() } else { format!("{}.dump", dump.file) };
+        host.make_parent(&file);
         return host.write_file(&file, out.as_bytes());
     }
     let labels = dump.opts.contains("actionlabels");
@@ -1145,6 +1160,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
     lines.push("}".into());
     lines.push("}".into());
     let file = if dump.file.ends_with(".dot") { dump.file.clone() } else { format!("{}.dot", dump.file) };
+    host.make_parent(&file);
     host.write_file(&file, (lines.join("\n") + "\n").as_bytes())
 }
 

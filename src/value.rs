@@ -1521,18 +1521,43 @@ fn join(items: &[Value], sep: &str, o: &mut String) {
     }
 }
 fn fmt_set_into(s: &SetV, o: &mut String) {
+    // TLC prints these sets by their elements when they are few: SUBSET S when S has fewer than 7
+    // elements (SubsetValue.toString), the others when they have fewer than 2000 (TLCGlobals.enumBound)
+    let few = match &s.k {
+        SetK::Subset(b) => b.enumerable() && b.size().map_or(false, |n| n < 7),
+        SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) => s.enumerable() && s.size().map_or(false, |n| n < 2000),
+        _ => false,
+    };
+    if few {
+        if let Ok(e) = s.elems() {
+            o.push('{');
+            join(e, ", ", o);
+            o.push('}');
+            return;
+        }
+    }
     match &s.k {
         SetK::Enum(e) => {
             o.push('{');
             join(e, ", ", o);
             o.push('}');
         }
+        // (TLC: the empty interval is printed as the empty set)
+        SetK::Interval(lo, hi) if hi < lo => o.push_str("{}"),
         SetK::Interval(lo, hi) => {
             o.push_str(&format!("{}..{}", lo, hi));
         }
         SetK::Subset(b) => {
             o.push_str("SUBSET ");
+            // (TLC's ParenthesizedSubset: an interval, and a union, intersection or difference it does not enumerate)
+            let paren = matches!(b.k, SetK::Interval(..)) || (matches!(b.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..)) && !b.enumerable());
+            if paren {
+                o.push('(');
+            }
             fmt_set_into(b, o);
+            if paren {
+                o.push(')');
+            }
         }
         SetK::FcnSet(d, r) => {
             o.push('[');

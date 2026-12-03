@@ -1340,6 +1340,8 @@ impl Evaluator {
                 }
                 check_stack()?;
                 let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+                // (the strings a constant definition makes have their place in TLC's order: `intern::arm_late`)
+                let _in_const = (late_waits() && crate::modules::def_level(def) == 0).then(InConst::enter);
                 let v = self.eval(body, &None)?;
                 // (only a definition of constant level is a constant, as in TLC: reads that a delayed
                 // value will make later are not counted yet)
@@ -2339,6 +2341,7 @@ impl Evaluator {
                             }
                             if let Some((b, c)) = self.expand_app(n, ctx)? {
                                 let (s0, p0) = (self.st_touch.get(), self.pr_touch.get());
+                                let _in_const = (top && late_waits() && crate::modules::def_level(def) == 0).then(InConst::enter);
                                 let v = self.eval_lazy(b, &c)?;
                                 if top && crate::modules::def_level(def) == 0 && self.st_touch.get() == s0 && self.pr_touch.get() == p0 {
                                     // a constant: evaluate it completely once (TLC precomputes constant definitions),
@@ -2550,11 +2553,11 @@ impl Evaluator {
                         return Ok(v.clone());
                     }
                 }
-                eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", fmt(f), fmt(arg)))
+                eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", crate::pprint::pfmt(f), crate::pprint::pfmt(arg)))
             }
             Value::Fcn(fc) => match bsearch(&fc.dom, arg) {
                 Ok(Some(i)) => return Ok(fc.vals[i].clone()),
-                Ok(None) => eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", fmt(f), fmt(arg))),
+                Ok(None) => eval_err(format!("Attempted to apply function:\n{}\nto argument {}, which is not in the domain of the function.", crate::pprint::pfmt(f), crate::pprint::pfmt(arg))),
                 Err(e) => Err(e),
             },
             Value::LazyFcn(lf) => return lf.apply(self, arg, false),

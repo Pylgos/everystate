@@ -209,7 +209,16 @@ impl P {
         let (t, v) = (self.t().t, self.t().v.clone());
         self.p += 1;
         match t {
-            CT::Num => return Ok(Value::Int(v.parse().unwrap_or(0))),
+            // (TLC reads it with Integer.parseInt, before it reads the modules)
+            CT::Num => {
+                return match v.parse::<i32>() {
+                    Ok(n) => Ok(Value::Int(n as i64)),
+                    Err(_) => err(
+                        "number",
+                        format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.NumberFormatException\n: For input string: \"{}\"", v),
+                    ),
+                }
+            }
             CT::Str => return Ok(Value::Str(str_id(&v))),
             CT::Id => {
                 return Ok(match v.as_str() {

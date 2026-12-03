@@ -127,7 +127,7 @@ fn starts_with(src: &[char], i: usize, s: &str) -> bool {
     true
 }
 
-/// `intern`: whether identifier / keyword tokens are interned as strings (TLC interns every token image).
+/// `intern`: whether the token images are interned as strings, as TLC does.
 pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
     let expanded;
     let src_str: &str = if src0.contains('\t') {
@@ -199,11 +199,22 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
         }
     }
     let kw: std::collections::HashSet<&str> = KEYWORDS.iter().copied().collect();
+    let mut seps = 0;
+    // modules open: SANY reads nothing after the end of the first one
+    let mut open = 0;
+    // the next token is part of a module header, whose dashes and MODULE are one token to SANY
+    let mut header = false;
     macro_rules! push {
         ($t:expr, $v:expr, $start:expr, $end:expr, $num:expr) => {
+            if intern && !std::mem::take(&mut header) {
+                // TLC interns the image of every token (TLC_NOTES 1.1)
+                let image: String = src[$start..$end].iter().collect();
+                str_id(&image);
+            }
             toks.push(Tok { t: $t, v: Rc::from($v), line, col: ($start - line_start + 1) as u32, ec: ($end - line_start) as u32, n: $num, stop: false })
         };
     }
+
     while i < n {
         let c = src[i];
         if c == '\n' {
@@ -249,7 +260,26 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
             while i < n && src[i] == '-' {
                 i += 1;
             }
+            let mut j = i;
+            while j < n && (src[j] == ' ' || src[j] == '\t') {
+                j += 1;
+            }
+            if starts_with(&src, j, "MODULE") && !is_id_char(at(j + 6)) {
+                if intern {
+                    let image: String = src[start..j + 6].iter().collect();
+                    str_id(&image);
+                }
+                header = true;
+                push!(T::Sep, "----", start, i, 0);
+                header = true;
+                open += 1;
+                continue;
+            }
             push!(T::Sep, "----", start, i, 0);
+            seps += 1;
+            if intern && seps == 1 {
+                crate::tlcstrings::after_header();
+            }
             continue;
         }
         if c == '=' && starts_with(&src, i, "====") {
@@ -257,6 +287,10 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 i += 1;
             }
             push!(T::End, "====", start, i, 0);
+            open -= 1;
+            if open == 0 {
+                break;
+            }
             continue;
         }
         if c == '"' {
@@ -318,9 +352,6 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                 push!(T::Op, "_", start, i, 0);
                 continue;
             }
-            if intern {
-                str_id(&word);
-            }
             let t = if kw.contains(word.as_str()) { T::Kw } else { T::Id };
             push!(t, word.as_str(), start, i, 0);
             continue;
@@ -346,7 +377,9 @@ pub fn lex(src0: &str, module_name: &str, intern: bool) -> R<Vec<Tok>> {
                     let digits: String = src[i + 2..j].iter().collect();
                     let v = i64::from_str_radix(&digits, radix).unwrap_or(i64::MAX);
                     i = j;
-                    push!(T::Num, v.to_string().as_str(), start, i, v);
+                    // (the image as written: TLC names a numeral it refuses by it)
+                    let image: String = src[start..i].iter().collect();
+                    push!(T::Num, image.as_str(), start, i, v);
                     continue;
                 }
             }

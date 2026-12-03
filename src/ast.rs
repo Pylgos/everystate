@@ -207,4 +207,10 @@ pub struct ModuleNode {
     pub extends: Vec<Name>,
     pub units: Vec<Unit>,
     pub strings: Vec<Rc<str>>,
+    /// The modules named after EXTENDS and after INSTANCE (`parser::relatives`).
+    pub rel: (Vec<Name>, Vec<Name>),
+    /// The numerals TLC refuses, as written: those above 2^31 - 1 and the decimals. In the order TLC
+    /// comes to them: definitions, inner modules, assumptions, theorems. Not those of proofs, which it
+    /// does not look at.
+    pub refused: Vec<Rc<str>>,
 }
