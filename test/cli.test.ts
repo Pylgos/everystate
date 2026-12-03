@@ -396,3 +396,33 @@ test('the XMLExporter stand-in lists the parameters of an operator', async () =>
   assert.match(r.stdout, /<uniquename>Init<\/uniquename><arity>0<\/arity><params\/><\/UserDefinedOpKind>/);
   fs.rmSync(dir, { recursive: true });
 });
+
+// SANY reads a module from top to bottom: a name can be used only after its declaration or definition,
+// or after a RECURSIVE declaration of it; the same within a LET. (TLC's verdict and position for each.)
+test('a name used before the module has it is an unknown operator, as in SANY', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-order-'));
+  const tail = "Init == x = 0\nNext == UNCHANGED x";
+  const cases: [string, string, string | null][] = [
+    ['Later', `VARIABLE x\nA == B + 1\nB == 1\n${tail}`, "line 4, col 6 to line 4, col 6 of module Later\n\nUnknown operator: `B'."],
+    ['InLet', `VARIABLE x\nY == LET a == b + 1\n         b == 1 IN a\n${tail}`, "line 4, col 15 to line 4, col 15 of module InLet\n\nUnknown operator: `b'."],
+    ['Self', `VARIABLE x\nF(n) == IF n = 0 THEN 0 ELSE F(n-1)\n${tail}`, "line 4, col 30 to line 4, col 30 of module Self\n\nUnknown operator: `F'."],
+    ['BeforeRec', `VARIABLE x\nG(n) == F(n) + 1\nRECURSIVE F(_)\nF(n) == IF n = 0 THEN 0 ELSE F(n-1)\n${tail}`, "line 4, col 9 to line 4, col 9 of module BeforeRec\n\nUnknown operator: `F'."],
+    ['Var', `A == x + 1\nVARIABLE x\n${tail}`, "line 3, col 6 to line 3, col 6 of module Var\n\nUnknown operator: `x'."],
+    ['LetSelf', `VARIABLE x\nZ == LET h(n) == IF n = 0 THEN 0 ELSE h(n-1) IN h(2)\n${tail}`, "line 4, col 39 to line 4, col 39 of module LetSelf\n\nUnknown operator: `h'."],
+    ['Assume', `VARIABLE x\nASSUME C > 0\nC == 1\n${tail}`, "line 4, col 8 to line 4, col 8 of module Assume\n\nUnknown operator: `C'."],
+    // allowed: RECURSIVE before the use, recursive functions, an operator of an extended module used before an instance brings it again
+    ['Rec', `VARIABLE x\nRECURSIVE F(_)\nG(n) == F(n) + 1\nF(n) == IF n = 0 THEN 0 ELSE G(n-1)\n${tail}`, null],
+    ['Fn', `VARIABLE x\nf[n \\in 0..3] == IF n = 0 THEN 0 ELSE f[n-1]\nY == LET g[n \\in 0..3] == IF n = 0 THEN 0 ELSE g[n-1] IN g[2]\n${tail}`, null],
+    ['LetRec', `VARIABLE x\nY == LET RECURSIVE h(_)\n         k(n) == h(n)\n         h(n) == IF n = 0 THEN 0 ELSE k(n-1) IN h(2)\n${tail}`, null],
+    ['Again', `VARIABLE x\nS == 1 .. 2\nINSTANCE Sequences\n${tail}`, null],
+  ];
+  for (const [name, body, said] of cases) {
+    fs.writeFileSync(path.join(dir, name + '.tla'), `---- MODULE ${name} ----\nEXTENDS Naturals\n${body}\n====\n`);
+    fs.writeFileSync(path.join(dir, name + '.cfg'), 'INIT Init\nNEXT Next\n');
+    const r = spawnSync(bin, [name + '.tla'], { cwd: dir, encoding: 'utf8' });
+    if (said === null) assert.equal(r.status, 0, `${name}: ${r.stdout}`);
+    else assert.ok(r.status === 150 && r.stdout.includes(said), `${name}: ${r.stdout}`);
+  }
+  fs.rmSync(dir, { recursive: true });
+});

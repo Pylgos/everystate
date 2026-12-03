@@ -147,6 +147,10 @@ pub struct ModuleInfo {
     pub vars: Vec<&'static Decl>,
     pub assumes: Vec<&'static Assume>,
     pub own_defs: Vec<&'static Def>,
+    /// The names the module's own text introduces, with the position (line, column) where that ends:
+    /// SANY reads a module from top to bottom, and a name can be used only after its declaration, its
+    /// definition or a RECURSIVE declaration of it.
+    pub usable: HashMap<Name, (u32, u32)>,
 }
 
 pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
@@ -154,6 +158,8 @@ pub type SourceResolver = Box<dyn Fn(&str) -> Option<String>>;
 type Scope = Vec<(Name, bool, Option<LocalDef>)>;
 
 pub struct Loader {
+    /// name resolution: the entries of the scope that cannot be used where it is now (see `E::Let`)
+    hidden: Vec<usize>,
     pub modules: HashMap<Name, Rc<ModuleInfo>>,
     pub builtins: HashMap<Name, Rc<ModuleInfo>>,
     pub resolve_source: SourceResolver,
@@ -169,13 +175,18 @@ fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
     Err(Box::new(Fail::Tla(TlaError { msg, loc, module: Some(name_str(module).to_string()), kind: "semantic" })))
 }
 
+/// Where the name of an application at `l` is: SANY points at the name alone, not at its arguments.
+fn name_loc(l: Loc, nm: Name) -> Loc {
+    [l[0], l[1], l[0], l[1] + (name_str(nm).chars().count() as u32).max(1) - 1]
+}
+
 fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
     v.iter().any(|y| std::ptr::eq(*y, x))
 }
 
 impl Loader {
     pub fn new(resolve_source: SourceResolver, builtins: HashMap<Name, Rc<ModuleInfo>>) -> Loader {
-        Loader { modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default() }
+        Loader { hidden: vec![], modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default() }
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
@@ -326,15 +337,17 @@ impl Loader {
         let mut theorem_defs: Vec<&'static Def> = vec![];
         for u in &ast.units {
             match u {
-                Unit::Variables(names) => {
+                Unit::Variables(names, loc) => {
                     for n in names {
+                        info.usable.insert(*n, (loc[2], loc[3]));
                         let d = leak(Decl { is_var: true, name: *n, arity: 0, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.vars.push(d);
                         add(&mut info, outer, me, *n, Sym::Decl(d), false, [0; 4])?;
                     }
                 }
-                Unit::Constants(decls) => {
+                Unit::Constants(decls, loc) => {
                     for p in decls {
+                        info.usable.insert(p.name, (loc[2], loc[3]));
                         let d = leak(Decl { is_var: false, name: p.name, arity: p.arity, idx: Cell::new(-1), module: me, value: RefCell::new(None), subst: Cell::new(None) });
                         info.consts.push(d);
                         add(&mut info, outer, me, p.name, Sym::Decl(d), false, [0; 4])?;
@@ -344,6 +357,8 @@ impl Loader {
                     let def = leak(Def::new(dn.name, dn.params.clone(), Some(&dn.body), me, dn.local, dn.loc));
                     add(&mut info, outer, me, dn.name, Sym::Def(def), dn.local, dn.loc)?;
                     info.own_defs.push(def);
+                    // (usable after the definition, or already after a RECURSIVE declaration)
+                    info.usable.entry(dn.name).or_insert((dn.loc[2], dn.loc[3]));
                 }
                 Unit::Instance(u) => {
                     // importInstance
@@ -373,6 +388,15 @@ impl Loader {
                             Sym::Def(d) => *d,
                             _ => continue,
                         };
+                        let dname = match prefix {
+                            Some(p) => name(&format!("{}!{}", p, nm)),
+                            None => *nm,
+                        };
+                        // (a name the module has already, such as an operator of a module it extends
+                        // too, could be used before the instance)
+                        if info.syms.get(dname).is_none() {
+                            info.usable.entry(dname).or_insert((u.loc[2], u.loc[3]));
+                        }
                         if sd.builtin.get().is_some() && prefix.is_none() {
                             add(&mut info, outer, me, *nm, *sym, u.local, sd.loc)?;
                             continue;
@@ -381,10 +405,6 @@ impl Loader {
                             add(&mut info, outer, me, *nm, *sym, u.local, sd.loc)?;
                             continue;
                         }
-                        let dname = match prefix {
-                            Some(p) => name(&format!("{}!{}", p, nm)),
-                            None => *nm,
-                        };
                         let mut params = u.params.clone();
                         params.extend(sd.params.iter().cloned());
                         let mut def = Def::new(dname, params, None, me, u.local, sd.loc);
@@ -399,6 +419,7 @@ impl Loader {
                     if let Some(nm) = nm {
                         let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
                         add(&mut info, outer, me, *nm, Sym::Def(def), false, *loc)?;
+                        info.usable.entry(*nm).or_insert((loc[2], loc[3]));
                     }
                 }
                 Unit::Theorem { name: nm, e, loc } => {
@@ -406,6 +427,7 @@ impl Loader {
                         if !matches!(e.e, E::AssumeProve) {
                             let def = leak(Def::new(*nm, vec![], Some(e), me, false, *loc));
                             add(&mut info, outer, me, *nm, Sym::Def(def), false, *loc)?;
+                            info.usable.entry(*nm).or_insert((loc[2], loc[3]));
                             info.own_defs.push(def);
                             theorem_defs.push(def);
                         }
@@ -415,7 +437,11 @@ impl Loader {
                     let i = self.process(m, Some(&info))?;
                     inner.insert(m.name, Rc::new(i));
                 }
-                Unit::Recursive => {}
+                Unit::Recursive(names, loc) => {
+                    for n in names {
+                        info.usable.entry(*n).or_insert((loc[2], loc[3]));
+                    }
+                }
             }
         }
         // pass 2: resolve names
@@ -498,7 +524,12 @@ impl Loader {
             E::App { name: nm, args, sel, r, .. } => {
                 let l = n.loc;
                 let me = m.name.unwrap();
-                if let Some(e) = scope.iter_mut().rev().find(|e| e.0 == *nm) {
+                if let Some(at) = scope.iter().rposition(|e| e.0 == *nm) {
+                    // (a later definition of the LET being read, and not declared RECURSIVE)
+                    if self.hidden.contains(&at) {
+                        return sem_err(format!("Unknown operator: `{}'.", nm), Some(name_loc(l, *nm)), me);
+                    }
+                    let e = &mut scope[at];
                     if sel.as_ref().map_or(false, |s| s.iter().any(|p| !matches!(p.k, SelK::Name(_)))) {
                         return sem_err(format!("Cannot take subexpression of `{}'.", nm), Some(l), me);
                     }
@@ -524,6 +555,14 @@ impl Loader {
                             }
                         }
                     }
+                    // a name of this module, used before the module has it
+                    let own = match (found.0, sel) {
+                        (Some(_), Some(parts)) => name(&parts[..parts.len() - found.1.len()].iter().map(|p| match p.k { SelK::Name(x) => x.to_string(), _ => String::new() }).collect::<Vec<_>>().join("!")),
+                        _ => *nm,
+                    };
+                    if found.0.is_some() && m.usable.get(&own).is_some_and(|at| (l[0], l[1]) <= *at) {
+                        return sem_err(format!("Unknown operator: `{}'.", own), Some(name_loc(l, own)), me);
+                    }
                     let (sym, rest, given) = match found {
                         (Some(s), rest, given) => (s, rest, given),
                         // (a prefix minus without Integers: SANY reports the symbol, then its use)
@@ -539,7 +578,7 @@ impl Loader {
                                 me,
                             );
                         }
-                        _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(l), me),
+                        _ => return sem_err(format!("Unknown operator: `{}'.", nm), Some(name_loc(l, *nm)), me),
                     };
                     let (want, base) = match sym {
                         Sym::Decl(d) => {
@@ -686,7 +725,30 @@ impl Loader {
                     }
                 }
                 let s = scope.len();
-                for d in defs.iter() {
+                // A definition of a LET sees the ones before it, and of itself and the later ones those
+                // that a RECURSIVE before it declares: the rest are hidden while it is read.
+                let names_of = |d: &'static LetDef| -> Vec<Name> {
+                    match d {
+                        LetDef::Def(d) => vec![d.name],
+                        LetDef::Inst(d) => d.inst_defs.get().unwrap().iter().map(|x| x.name).collect(),
+                    }
+                };
+                let hidden0 = self.hidden.len();
+                for (i, d) in defs.iter().enumerate() {
+                    let from = match d {
+                        LetDef::Def(d) => (d.loc[0], d.loc[1]),
+                        LetDef::Inst(d) => (d.loc[0], d.loc[1]),
+                    };
+                    for later in &defs[i..] {
+                        if matches!(later, LetDef::Def(x) if x.rec.is_some_and(|at| at < from)) {
+                            continue;
+                        }
+                        for nm in names_of(later) {
+                            if let Some(at) = scope[let_start..s].iter().rposition(|e| e.0 == nm) {
+                                self.hidden.push(let_start + at);
+                            }
+                        }
+                    }
                     match d {
                         LetDef::Inst(d) => {
                             scope.extend(d.params.iter().map(|p| (p.name, false, None)));
@@ -707,6 +769,7 @@ impl Loader {
                             scope.truncate(s);
                         }
                     }
+                    self.hidden.truncate(hidden0);
                 }
                 self.resolve(body, scope, m)?;
             }
