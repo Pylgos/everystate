@@ -304,6 +304,15 @@ body is a function constructor, is not built: it stays a `LazyFcn`, as in the tr
 point by point by a compiled copy of the constructor's body where it has no context (`FnPt`, `apply_lazy`).
 Such a function is the value of `f` in `f[x]` only: any other use of the parameter evaluates the argument
 in full (`by_name` with `whole`), and a definition that reads the next state is left to the tree-walker.
+A recursive definition that takes the elements of a set one at a time,
+`Op(.., S, ..) == IF S = {} THEN base ELSE LET x == CHOOSE x \in S : TRUE IN item + Op(.., S \ {x}, ..)`
+with the call on either side and for `+` any operator of two values that a standard module implements
+(`-`, `*`, `\o`, `Append`; not the language's own, such as `\cup`), is also compiled as the loop it is
+(`Fold`, `fold_shape`): `item` for each element in the set's order, which is the order `CHOOSE` takes
+them in, then `base`, then the operator from the last element back, so that the values, the order of
+evaluation and the depth each part is evaluated at are those of the calls. No smaller set is built and no
+frame is taken per element. The loop is used when `S` is a set with its elements at hand and neither part
+needs the tree-walker; otherwise the call runs the compiled body as before.
 The value of a closed constant `LET` definition is asked of the tree-walker once and kept on the definition
 (`cval`), as the tree-walker keeps it.
 

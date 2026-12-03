@@ -139,6 +139,27 @@ export const cases = [
   // the values, the cells the step cache notes, and the errors are those of the tree-walker and of TLC
   { name: 'recursive-operators', file: 'Recursive.tla' },
   { name: 'recursive-operator-reads-in-the-step-cache', file: 'RecursiveCache.tla' },
+  // a recursive operator that takes the elements of a set one at a time runs as a loop: the values, the order
+  // of the elements and the errors are those of the recursion
+  { name: 'recursive-operators-over-a-set', file: 'SetFold.tla' },
+  ...Object.entries({
+    'outside-the-domain': 'Sum(f, 0..x) >= 0',
+    'not-a-set': 'x < 2 \\/ Count(IF x = 2 THEN <<1>> ELSE {}) = 0',
+    'overflow': 'Prod(1..x) > 0',
+    'element-of-another-kind': 'Alt(IF x = 2 THEN {"a"} ELSE {x}) < 5',
+    // the call on the left: the operator fails on the last element, which is the first it is applied to
+    'step-with-the-call-on-the-left': 'Len(Left(IF x = 2 THEN {1, 2} ELSE {<<x>>})) > 0',
+  }).map(([n, inv]) => ({ name: 'recursive-operator-over-a-set-error-' + n, cfg: INV, tla: m('T', 'Integers, Sequences', `VARIABLE x
+RECURSIVE Sum(_, _), Count(_), Prod(_), Alt(_), Left(_)
+Sum(g, S) == IF S = {} THEN 0 ELSE LET e == CHOOSE e \\in S : TRUE IN g[e] + Sum(g, S \\ {e})
+Count(S) == IF S = {} THEN 0 ELSE LET e == CHOOSE e \\in S : TRUE IN 1 + Count(S \\ {e})
+Prod(S) == IF S = {} THEN 1 ELSE LET e == CHOOSE e \\in S : TRUE IN (e * 100000) * Prod(S \\ {e})
+Alt(S) == IF S = {} THEN 0 ELSE LET e == CHOOSE e \\in S : TRUE IN e - Alt(S \\ {e})
+Left(S) == IF S = {} THEN <<>> ELSE LET e == CHOOSE e \\in S : TRUE IN Left(S \\ {e}) \\o e
+f[i \\in 0..2] == i + x
+Inv == ${inv}
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1`) })),
   ...Object.entries({
     'outside-the-domain': 'f[i \\in 0..2] == i + x\nRECURSIVE S(_, _)\nS(g, k) == IF k = 0 THEN g[0] ELSE g[k] + S(g, k - 1)\nInv == S(f, x) >= 0',
     'wrong-number-of-arguments': 'f[i \\in 0..5, j \\in 0..1] == i + x\nAp(g, k) == g[k, 0]\nAp1(g, k) == g[k]\nInv == Ap(f, x) >= 0 /\\ (x < 2 \\/ Ap1(f, x) >= 0)',

@@ -775,7 +775,8 @@ pub struct Checker<'a> {
     /// the symmetry permutations as dense tables indexed by string id
     perms: Vec<Vec<u32>>,
     /// memo of `permute` for compound values: (value hash, permutation index) -> (value, its image)
-    perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>)>>,
+    /// (the key is a hash already: the table mixes it, and does not hash it again as a byte string)
+    perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>), crate::codec::FxBuild>>,
     pub(crate) outdeg: Vec<u64>,
     pub(crate) cur_level: u32,
     /// Also the placeholder in `states` for a state that the parallel search holds in serialized form
