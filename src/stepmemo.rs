@@ -16,9 +16,93 @@ use crate::model::Pred;
 use crate::modules::Def;
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 use std::rc::Rc;
 
-type Keys = HashSet<Vec<Id>, crate::codec::FxBuild>;
+/// A set of combinations of ids, all of one length. The ids are kept side by side in arrays, and a
+/// table with open addressing holds the number of each combination, so one costs four bytes per id and
+/// eight to sixteen for the table, where a set of vectors took some 60 and an allocation for each.
+/// Every worker has its own memos, and a model can have many.
+#[derive(Default)]
+struct Keys {
+    /// the combinations, one after the other, `CHUNK` to an array (an array that grew would be copied
+    /// again and again, and the allocator keeps what was left behind for a while)
+    ids: Vec<Vec<Id>>,
+    /// by hash: the number of a combination + 1, 0 for none; a power of two long, at most half taken
+    index: Vec<u32>,
+    len: usize,
+}
+impl Keys {
+    const CHUNK: usize = 1 << 10;
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    #[inline]
+    fn hash(key: &[Id]) -> usize {
+        let mut h = crate::codec::Fx::default();
+        for &x in key {
+            h.write_u32(x);
+        }
+        h.finish() as usize
+    }
+    /// Where `key` is in the index, or the free place it would go to.
+    #[inline]
+    fn find(&self, key: &[Id]) -> (usize, bool) {
+        let (n, mask) = (key.len(), self.index.len() - 1);
+        let mut i = Self::hash(key) & mask;
+        loop {
+            let c = self.index[i] as usize;
+            if c == 0 {
+                return (i, false);
+            }
+            // (a loop: the combinations are a few ids long, and comparing slices is a call)
+            let at = (c - 1) % Self::CHUNK * n;
+            if self.ids[(c - 1) / Self::CHUNK][at..at + n].iter().zip(key).all(|(a, b)| a == b) {
+                return (i, true);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    #[inline]
+    fn contains(&self, key: &[Id]) -> bool {
+        // (a predicate that reads no variable has the one combination)
+        if self.len == 0 || key.is_empty() {
+            return self.len > 0;
+        }
+        self.find(key).1
+    }
+    fn insert(&mut self, key: &[Id]) {
+        let n = key.len();
+        if n == 0 {
+            self.len = 1;
+            return;
+        }
+        if (self.len + 1) * 2 > self.index.len() {
+            let mask = (self.index.len() * 2).max(16) - 1;
+            self.index.clear();
+            self.index.resize(mask + 1, 0);
+            for (c, k) in self.ids.iter().flat_map(|a| a.chunks_exact(n)).enumerate() {
+                let mut i = Self::hash(k) & mask;
+                while self.index[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                self.index[i] = c as u32 + 1;
+            }
+        }
+        let (i, found) = self.find(key);
+        if !found {
+            if self.len % Self::CHUNK == 0 {
+                self.ids.push(Vec::with_capacity(Self::CHUNK * n));
+            }
+            self.ids[self.len / Self::CHUNK].extend_from_slice(key);
+            self.len += 1;
+            self.index[i] = self.len as u32;
+        }
+    }
+}
 
 pub(crate) struct StepMemo {
     /// the variables `v` reads
@@ -147,12 +231,13 @@ impl StepMemo {
         }
         if a {
             if self.holds.len() < self.max {
-                self.holds.insert(self.key.clone());
+                self.holds.insert(&self.key);
             }
         } else if self.quiet.len() < self.max && self.still(cur, row) {
-            let mut k = self.key.clone();
-            k.extend(self.sub.iter().map(|&k| cur[k as usize]));
-            self.quiet.insert(k);
+            let n = self.key.len();
+            self.key.extend(self.sub.iter().map(|&k| cur[k as usize]));
+            self.quiet.insert(&self.key);
+            self.key.truncate(n);
         }
     }
     pub(crate) fn report(&self) -> String {
@@ -386,5 +471,28 @@ impl Reads<'_> {
         let under = self.scope(body, false, base, &d.params)?;
         self.under.insert((me, at(base)), Some(under.clone()));
         Some(under)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_hold_what_was_put_in() {
+        for n in 0..4usize {
+            let mut k = Keys::default();
+            let key = |i: u32| (0..n as u32).map(|j| i.wrapping_mul(2654435761).rotate_left(j) % (1 << 20) + j).collect::<Vec<Id>>();
+            assert!(!k.contains(&key(1)) && k.is_empty());
+            let mut put = HashSet::new();
+            for i in 0..5000 {
+                k.insert(&key(i));
+                k.insert(&key(i));
+                put.insert(key(i));
+                assert_eq!(k.len(), put.len());
+            }
+            assert!((0..5000).all(|i| k.contains(&key(i))));
+            assert!((5000..9000).all(|i| k.contains(&key(i)) == put.contains(&key(i))));
+        }
     }
 }
