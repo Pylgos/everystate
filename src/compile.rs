@@ -189,6 +189,10 @@ fn skel_run<'s>(sk: &'s Skel, cx: &Cx, path: &mut Path<'s>, bids: &mut SmallIds,
                         if let SetK::Interval(lo, hi) = &s.k {
                             return (*lo..=*hi).map(|i| hc::id(&Value::Int(i))).collect();
                         }
+                        // (a set too large to keep is walked by the quantifier as compiled)
+                        if s.walked().ok()?.is_some() {
+                            return None;
+                        }
                         s.elems().ok()?.iter().map(hc::id).collect()
                     });
                     if let Some(xs) = got {
@@ -899,39 +903,59 @@ struct FlatB {
 }
 impl Bnds {
     /// Calls `f` for every binding, in the tree-walker's order (the first name varies fastest), until it
-    /// returns true; all the sets are evaluated and enumerated before the first binding.
-    fn each(&self, cx: &Cx, f: &mut dyn FnMut() -> R<bool>) -> R<bool> {
+    /// returns true; all the sets are evaluated and enumerated before the first binding. With `walk`, for a
+    /// caller that keeps nothing per binding, a set too large to keep is not built: its elements are made
+    /// one at a time (`SetV::walk`), as the tree-walker's `walk_bindings` makes them.
+    fn each(&self, cx: &Cx, walk: bool, f: &mut dyn FnMut() -> R<bool>) -> R<bool> {
+        #[inline(always)]
+        fn elems(s: &SetV, walk: bool) -> R<Elems<'_>> {
+            if walk { s.walk() } else { Ok(Elems::Kept(s.elems()?)) }
+        }
+        #[inline(always)]
+        fn bind(fb: &FlatB, cx: &Cx, v: &Value) -> R<()> {
+            if fb.tuple {
+                match v {
+                    Value::Tuple(t) if t.len() == fb.slots.len() => {
+                        for (j, &s) in fb.slots.iter().enumerate() {
+                            cx.f.set(s, t[j].clone());
+                        }
+                    }
+                    _ => return bail(),
+                }
+            } else {
+                cx.f.set(fb.slots[0], v.clone());
+            }
+            Ok(())
+        }
         let mut sets: Vec<Rc<SetV>> = Vec::with_capacity(self.sets.len());
         for s in &self.sets {
             let s = as_set(s(cx)?)?;
-            s.elems()?;
+            elems(&s, walk)?;
             sets.push(s);
         }
-        fn rec(b: &Bnds, sets: &[Rc<SetV>], i: isize, cx: &Cx, f: &mut dyn FnMut() -> R<bool>) -> R<bool> {
+        fn rec(b: &Bnds, sets: &[Rc<SetV>], i: isize, cx: &Cx, walk: bool, f: &mut dyn FnMut() -> R<bool>) -> R<bool> {
             if i < 0 {
                 return f();
             }
             let fb = &b.flat[i as usize];
-            for v in sets[fb.set].elems()? {
-                if fb.tuple {
-                    match v {
-                        Value::Tuple(t) if t.len() == fb.slots.len() => {
-                            for (j, &s) in fb.slots.iter().enumerate() {
-                                cx.f.set(s, t[j].clone());
-                            }
-                        }
-                        _ => return bail(),
-                    }
-                } else {
-                    cx.f.set(fb.slots[0], v.clone());
+            let es = match elems(&sets[fb.set], walk)? {
+                Elems::Kept(es) => es,
+                made => {
+                    return made.until(&mut |v| {
+                        bind(fb, cx, v)?;
+                        rec(b, sets, i - 1, cx, walk, &mut *f)
+                    })
                 }
-                if rec(b, sets, i - 1, cx, f)? {
+            };
+            for v in es {
+                bind(fb, cx, v)?;
+                if rec(b, sets, i - 1, cx, walk, f)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         }
-        rec(self, &sets, self.flat.len() as isize - 1, cx, f)
+        rec(self, &sets, self.flat.len() as isize - 1, cx, walk, f)
     }
 }
 fn simple_bound(bounds: &'static [Bound]) -> Option<(Name, N)> {
@@ -1329,7 +1353,7 @@ impl Comp {
                         let body = self.expr(body, &inner);
                         let forall = *forall;
                         return Box::new(move |cx| {
-                            let stopped = b.each(cx, &mut || Ok(truth(body(cx)?)? != forall))?;
+                            let stopped = b.each(cx, true, &mut || Ok(truth(body(cx)?)? != forall))?;
                             Ok(Value::Bool(stopped != forall))
                         });
                     }
@@ -1349,7 +1373,17 @@ impl Comp {
                         }
                         return Ok(Value::Bool(forall));
                     }
-                    for x in s.elems()? {
+                    let es = match s.walk()? {
+                        Elems::Kept(es) => es,
+                        made => {
+                            let stopped = made.until(&mut |x| {
+                                cx.f.set(slot, x.clone());
+                                Ok(truth(body(cx)?)? != forall)
+                            })?;
+                            return Ok(Value::Bool(stopped != forall));
+                        }
+                    };
+                    for x in es {
                         cx.f.set(slot, x.clone());
                         if truth(body(cx)?)? != forall {
                             return Ok(Value::Bool(!forall));
@@ -1369,7 +1403,26 @@ impl Comp {
                 let body = self.expr(body, &push(sc, ScK::Slot { name: nm, slot }));
                 Box::new(move |cx| {
                     let s = as_set(set(cx)?)?;
-                    let es = s.elems()?;
+                    let es = match s.walk()? {
+                        Elems::Kept(es) => es,
+                        made => {
+                            let mut found = None;
+                            made.until(&mut |x| {
+                                if !always {
+                                    cx.f.set(slot, x.clone());
+                                    if !truth(body(cx)?)? {
+                                        return Ok(false);
+                                    }
+                                }
+                                found = Some(x.clone());
+                                Ok(true)
+                            })?;
+                            return match found {
+                                Some(x) => Ok(x),
+                                None => bail(),
+                            };
+                        }
+                    };
                     if always {
                         if let Some(x) = es.first() {
                             return Ok(x.clone());
@@ -1420,7 +1473,7 @@ impl Comp {
                         let e = self.expr(e, &inner);
                         return Box::new(move |cx| {
                             let mut out: Vec<Value> = Vec::new();
-                            b.each(cx, &mut || {
+                            b.each(cx, false, &mut || {
                                 out.push(e(cx)?);
                                 Ok(false)
                             })?;
@@ -1459,7 +1512,7 @@ impl Comp {
                 let lazy = self.fallback(n, sc);
                 Box::new(move |cx| {
                     let s = as_set(set(cx)?)?;
-                    if !s.enumerable() {
+                    if !s.enumerable() || s.long_pass() {
                         return lazy(cx);
                     }
                     if let SetK::Interval(1, hi) = &s.k {
@@ -2309,14 +2362,27 @@ impl Comp {
                                     return r;
                                 }
                                 let s = as_set(rhs(cx)?)?;
-                                let es = s.elems()?;
+                                let es = s.walk()?;
                                 ev.n_assigned.set(ev.n_assigned.get() + 1);
                                 let mut r = Ok(());
-                                for x in es {
-                                    cx.nxt.set(idx, ev.settle(x.clone())?);
-                                    r = k();
-                                    if r.is_err() {
-                                        break;
+                                match es {
+                                    Elems::Kept(es) => {
+                                        for x in es {
+                                            cx.nxt.set(idx, ev.settle(x.clone())?);
+                                            r = k();
+                                            if r.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    made => {
+                                        r = made
+                                            .until(&mut |x| {
+                                                cx.nxt.set(idx, ev.settle(x.clone())?);
+                                                k()?;
+                                                Ok(false)
+                                            })
+                                            .map(|_| ())
                                     }
                                 }
                                 cx.nxt.clear(idx);
@@ -2439,7 +2505,7 @@ impl Comp {
                         let body = self.act_inner(body, &inner);
                         self.top_slots.truncate(mark);
                         return Box::new(move |cx, k| {
-                            b.each(cx, &mut || {
+                            b.each(cx, true, &mut || {
                                 body(cx, &mut *k)?;
                                 Ok(false)
                             })?;
@@ -2469,7 +2535,18 @@ impl Comp {
                         }
                         return Ok(());
                     }
-                    for x in s.elems()? {
+                    let es = match s.walk()? {
+                        Elems::Kept(es) => es,
+                        made => {
+                            made.until(&mut |x| {
+                                cx.f.set(slot, x.clone());
+                                body(cx, &mut *k)?;
+                                Ok(false)
+                            })?;
+                            return Ok(());
+                        }
+                    };
+                    for x in es {
                         cx.f.set(slot, x.clone());
                         body(cx, k)?;
                     }

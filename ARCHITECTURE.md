@@ -146,6 +146,24 @@ constructor not yet enumerated) and `Thunk` (a delayed argument, `eval::Lazy`).
   `SUBSET S`, `[S -> T]`, a record set, a product, `Seq(S)`, `Nat` / `Int` / `STRING`, and TLC's lazy
   union, intersection, difference and filter. `elems()` enumerates a symbolic set once and caches the
   result; `contains()` answers membership without enumerating where it can.
+- `walk()` gives the elements for one pass, in the order of `elems()`. `SUBSET S` with more than 20
+  elements in S (2^20 subsets take 0.3 GB built) and a `kSubset(k, S)` kept symbolic are not built for
+  it: the subsets are made one at a time, by size and then by position in S, by the generator that
+  `elems()` fills its vector from (`Subsets`; TLC_NOTES 2.2). A caller keeps its own loop over the
+  vector of a set that is kept and hands only the subsets that are made to `Elems::until`: a call per
+  element cost a model of nested quantifiers over small sets 4% (VoteProof). What only passes over a set
+  walks it: `\E` and `\A`, CHOOSE, `x \in S` and `x \subseteq S` as assignments, the base of a lazy
+  filter, and the compiled forms of these (a compiled quantifier with several bounds does not: it fails
+  on such a set and the tree-walker takes over). What keeps something per element (`{e : x \in S}`, a
+  function constructor, `\A` over an action, the split of `Next`) calls `elems()`, which builds
+  `SUBSET S` up to 26 elements in S and no symbolic `kSubset`. A set that TLC refuses is refused in
+  TLC's words: a `kSubset` of more than 2^31 - 1 subsets, and more than a million elements kept by a
+  filter of a set that cannot be built (TLC's bound on any set it constructs). Only an assignment goes
+  through such a filter without keeping it, as in TLC (`unbuilt_filter`). What can answer without the
+  elements of such a filter does not ask for them (`long_pass`): a function over it stays lazy, as over
+  a set that cannot be enumerated, a LET does not measure it, and an intersection enumerates its other
+  side. `RandomElement` makes the element at the position it draws (`walked_at`), which is the one it
+  took from the set built.
 - Composite values cache their hash (`h`, 0 = not computed). Values are immutable once built, and states
   share unchanged values with their parents (`Rc`), so most of a state is never hashed twice.
 - Comparison (`compare`) follows TLC's rules, including its errors for incomparable values.
@@ -574,6 +592,10 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
   value computed whole; `EVERYSTATE_VERIFY_DELTAS=1` checks it during a run.
 - **The value representation**: `codec.rs` serialises every variant (`T_*` tags); `stepcache::vsize` sizes
   them; `checker::permute` maps model values through them.
+- **The order of a set's elements**: `SetV::walk` must give what `SetV::elems` gives, in the same
+  order, whether or not it builds the set (CHOOSE and the order of successors depend on it), and
+  `SetV::walked_at` the element at a position in that order. A caller of `walk` that keeps a value
+  per element belongs on `elems` (`Evaluator::for_bindings`).
 - **Where a new state is kept**: `compute_init` and the loop of `Checker::search` push it as a row of
   ids (`idmode`, and `rows` for a recorded graph), to the state store (`ext`) or to `states`;
   `state_at` reads all three (and the parallel search's bytes), and gives the placeholder for a state

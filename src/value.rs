@@ -117,6 +117,81 @@ pub struct SetV {
     pub canon: Cell<u64>,
 }
 
+/// A pass over `SUBSET S` (`SetV::walk`) builds the set while S has at most this many elements and
+/// makes the subsets one at a time beyond. Built, the 2^20 subsets of 20 elements take 0.3 GB and
+/// half a second, and every further element doubles both; up to there the vector is affordable, and it
+/// serves every later pass over the same set.
+const KEPT_BASE: i64 = 20;
+/// What needs the vector (`SetV::elems`) gets it for `SUBSET S` while S has at most this many elements.
+const BUILT_BASE: usize = 26;
+
+/// The elements of a set for one pass over them (`SetV::walk`).
+pub enum Elems<'a> {
+    /// of a set that is kept as a vector
+    Kept(&'a [Value]),
+    /// of a set of subsets that is not: made one at a time
+    Made(Subsets<'a>),
+}
+impl Elems<'_> {
+    /// Calls `f` with one element after the other until it returns true; whether it did. This is for
+    /// the subsets that are made. The loop over the vector of a set that is kept stays where it was,
+    /// in the caller: quantifiers over small sets are evaluated by the million, and a call per element
+    /// costs them several percent.
+    pub fn until(self, f: &mut dyn FnMut(&Value) -> R<bool>) -> R<bool> {
+        match self {
+            Elems::Kept(es) => {
+                for x in es {
+                    if f(x)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Elems::Made(subsets) => {
+                for x in subsets {
+                    if f(&x)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+/// The subsets of `base` (normalized) with `idx.len()` to `max` elements: by size, and those of one
+/// size by index combinations in lexicographic order, which is the normalized order. `idx` is the
+/// combination to give next, None after the last.
+pub struct Subsets<'a> {
+    base: &'a [Value],
+    idx: Option<Vec<usize>>,
+    max: usize,
+}
+impl<'a> Subsets<'a> {
+    fn new(base: &'a [Value], min: usize, max: usize) -> Subsets<'a> {
+        Subsets { base, idx: if min <= max && max <= base.len() { Some((0..min).collect()) } else { None }, max }
+    }
+}
+impl Iterator for Subsets<'_> {
+    type Item = Value;
+    fn next(&mut self) -> Option<Value> {
+        let ix = self.idx.as_mut()?;
+        let v = SetV::of(ix.iter().map(|&i| self.base[i].clone()).collect());
+        // the next combination: the last index that can still move goes up by one and those
+        // after it follow it; when none can, the first combination of the next size
+        let (n, k) = (self.base.len(), ix.len());
+        match (0..k).rev().find(|&i| ix[i] < n - k + i) {
+            Some(i) => {
+                ix[i] += 1;
+                for j in i + 1..k {
+                    ix[j] = ix[j - 1] + 1;
+                }
+            }
+            None if k < self.max => self.idx = Some((0..=k).collect()),
+            None => self.idx = None,
+        }
+        Some(v)
+    }
+}
+
 thread_local! {
     static EMPTY_TUPLE: Value = Value::Tuple(TupleV::rc(Vec::new()));
     static EMPTY_SET: Rc<SetV> = Rc::new(SetV::new(SetK::Enum(Vec::new())));
@@ -168,7 +243,8 @@ impl SetV {
             SetK::Cap(a, b) => a.enumerable() || b.enumerable(),
             SetK::Diff(a, _) => a.enumerable(),
             SetK::Union(ss) => ss.iter().all(|x| x.enumerable()),
-            SetK::Filter(f) => f.s.enumerable(),
+            // (the base only has to be walked: a kSubset that is never enumerated will do)
+            SetK::Filter(f) => f.s.enumerable() || matches!(&f.s.k, SetK::KSubset(_, b) if b.enumerable()),
         }
     }
     pub fn size(&self) -> R<i64> {
@@ -385,6 +461,112 @@ impl SetV {
         Ok(self.cache.get().unwrap())
     }
 
+    /// For a set of subsets too large to keep as a vector: the elements of its base and, when the
+    /// subsets all have one size, that size. That is `SUBSET S` with more than `KEPT_BASE` elements in S,
+    /// and a `kSubset(k, S)` that was not enumerated when it was made. None for a set that is kept.
+    pub fn walked(&self) -> R<Option<(&[Value], Option<usize>)>> {
+        if self.cache.get().is_none() {
+            match &self.k {
+                SetK::Subset(b) if b.enumerable() && b.size()? > KEPT_BASE => return Ok(Some((b.elems()?, None))),
+                SetK::KSubset(k, b) if *k > 0 && b.enumerable() => {
+                    // TLC counts the subsets in 63 bits and enumerates at most 2^31 - 1 of them
+                    // (SubsetValue.numberOfKElements, KElementEnumerator); these are its words
+                    let n = self.size()?;
+                    if n == i64::MAX {
+                        return eval_err(format!("k={} and n={}", k, b.size()?));
+                    }
+                    if n > i32::MAX as i64 {
+                        return eval_err("Subset too large.".into());
+                    }
+                    return Ok(Some((b.elems()?, Some(usize::try_from(*k).unwrap_or(usize::MAX)))));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Is this a set that is only ever walked, because `elems` cannot build it? (What is wrong with
+    /// such a set is left for the walk to report.)
+    pub fn never_built(&self) -> bool {
+        self.cache.get().is_none()
+            && match &self.k {
+                SetK::Subset(b) => b.enumerable() && matches!(b.size(), Ok(n) if n > BUILT_BASE as i64),
+                SetK::KSubset(k, b) => *k > 0 && b.enumerable(),
+                _ => false,
+            }
+    }
+    /// The filter, when this is a filter that has not been enumerated of a set that is never built.
+    pub fn unbuilt_filter(&self) -> Option<&FilterSet> {
+        match &self.k {
+            SetK::Filter(f) if self.cache.get().is_none() && f.s.never_built() => Some(f),
+            _ => None,
+        }
+    }
+    /// Does enumerating this set take a pass over a set that is never built, through a filter of it?
+    /// Such a pass is long and may end at TLC's bound on what a filter keeps, so what can answer without
+    /// the elements does not ask for them: a function over such a set stays lazy, as in TLC, and an
+    /// intersection enumerates its other side. (The cases are those of `compute`; a base that is such
+    /// a pass itself is seen before its size is asked for.)
+    pub fn long_pass(&self) -> bool {
+        self.cache.get().is_none()
+            && match &self.k {
+                SetK::Filter(f) => f.s.long_pass() || f.s.never_built(),
+                SetK::Subset(a) | SetK::Diff(a, _) => a.long_pass(),
+                SetK::Cup(a, b) | SetK::FcnSet(a, b) => a.long_pass() || b.long_pass(),
+                SetK::Cap(a, b) => (!a.enumerable() || a.long_pass()) && (!b.enumerable() || b.long_pass()),
+                SetK::RecSet(_, ss) | SetK::Cross(ss) | SetK::Union(ss) => ss.iter().any(|x| x.long_pass()),
+                _ => false,
+            }
+    }
+
+    /// The element at position `at` of a pass over the subsets of `base` (those of `size` elements, or
+    /// all of them: `walked`), without the pass: for each place in turn, the first index that leaves
+    /// more combinations than are still to be skipped. There are fewer than 2^31 subsets.
+    pub fn walked_at(base: &[Value], size: Option<usize>, mut at: u64) -> Value {
+        fn choose(n: usize, k: usize) -> u64 {
+            (0..k.min(n - k)).fold(1, |c, i| c * (n - i) as u64 / (i as u64 + 1))
+        }
+        let n = base.len();
+        // of all subsets, the smaller come first
+        let mut k = size.unwrap_or(0);
+        while size.is_none() && at >= choose(n, k) {
+            at -= choose(n, k);
+            k += 1;
+        }
+        let mut out = Vec::with_capacity(k);
+        let mut i = 0;
+        for left in (0..k).rev() {
+            // the combinations with index i in this place
+            while at >= choose(n - i - 1, left) {
+                at -= choose(n - i - 1, left);
+                i += 1;
+            }
+            out.push(base[i].clone());
+            i += 1;
+        }
+        SetV::of(out)
+    }
+
+    /// The elements in normalized order, for one pass over them. A set that is not kept (`walked`) is
+    /// not built: its elements are made one at a time, in the order `elems` would have them, as TLC's
+    /// SubsetValue.elementsNormalized and KElementEnumerator make them. Fails as `elems` does when the
+    /// set, or the base of such a set, cannot be enumerated; the pass itself cannot fail.
+    #[inline(always)]
+    pub fn walk(&self) -> R<Elems<'_>> {
+        match &self.k {
+            SetK::Subset(_) | SetK::KSubset(..) => self.walk_subsets(),
+            _ => Ok(Elems::Kept(self.elems()?)),
+        }
+    }
+    fn walk_subsets(&self) -> R<Elems<'_>> {
+        Ok(match self.walked()? {
+            Some((b, None)) => Elems::Made(Subsets::new(b, 0, b.len())),
+            Some((b, Some(k))) => Elems::Made(Subsets::new(b, k, k)),
+            None => Elems::Kept(self.elems()?),
+        })
+    }
+
     /// The number of elements `compute` is about to build for this set of functions, set of records or
     /// product (`what`), from the sizes of its components and before any of them is enumerated; None
     /// when a component has no size (enumerating it then reports that). More than 50 million is an error.
@@ -403,28 +585,12 @@ impl SetV {
             SetK::Subset(base) => {
                 let b = base.elems()?;
                 let n = b.len();
-                if n > 26 {
+                if n > BUILT_BASE {
                     return eval_err(format!("Attempted to enumerate SUBSET of a set with {} elements; this is too large.", n));
                 }
                 let mut out: Vec<Value> = Vec::with_capacity(1usize << n);
                 // by size, then lexicographic: this is the normalized set order
-                let mut idx: Vec<usize> = Vec::new();
-                fn rec(b: &[Value], n: usize, start: usize, k: usize, idx: &mut Vec<usize>, out: &mut Vec<Value>) {
-                    if k == 0 {
-                        out.push(SetV::of(idx.iter().map(|&i| b[i].clone()).collect()));
-                        return;
-                    }
-                    let mut i = start;
-                    while i + k <= n {
-                        idx.push(i);
-                        rec(b, n, i + 1, k - 1, idx, out);
-                        idx.pop();
-                        i += 1;
-                    }
-                }
-                for k in 0..=n {
-                    rec(b, n, 0, k, &mut idx, &mut out);
-                }
+                out.extend(Subsets::new(b, 0, n));
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
@@ -536,7 +702,8 @@ impl SetV {
                 sort_dedup(out)
             }
             SetK::Cap(a, b) => {
-                let (x, y) = if a.enumerable() {
+                // (of two sets that can be enumerated, not the one that takes a pass over a set never built)
+                let (x, y) = if a.enumerable() && !(b.enumerable() && a.long_pass()) {
                     (a, b)
                 } else if b.enumerable() {
                     (b, a)
@@ -574,7 +741,7 @@ impl SetV {
                 sort_dedup(out)
             }
             SetK::Filter(f) => {
-                if !f.s.enumerable() {
+                if !self.enumerable() {
                     return self.not_enum();
                 }
                 sort_dedup(ev().filter_elems(f)?)

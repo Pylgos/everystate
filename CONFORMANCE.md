@@ -81,4 +81,20 @@ from the Java implementation, and the community-module operators (21 of 21 runna
 - A POSTCONDITION whose definition is a constant, such as `Post == FALSE`: TLC rejects it after a
   run without a violation ("The post condition Post cannot be a constant.") and, after a violation,
   silently evaluates no postcondition at all. everystate evaluates it like any other.
+- `RandomElement` of `SUBSET S` with 21 to 30 elements in S, or of a `kSubset` too large to enumerate,
+  makes the subset at the position it draws. TLC builds the whole set first and fails when its heap
+  cannot hold it (`RandomElement(kSubset(10, 1..30))`, 30 million subsets, with a 3 GB heap: "GC
+  overhead limit exceeded" after three minutes).
+- A `\E` at the top of the next-state relation over a set that is only walked (`SUBSET S` with more than
+  26 elements in S, a large `kSubset`) is one action; TLC makes an action of every subset (for half a
+  million in five seconds; for the 2^27 of 27 elements it was stopped after five minutes). The steps and
+  their order are the same, but a trace names such a step by the whole `\E`, where TLC names it by the
+  body or by the definition the body applies.
+- Over such a set, or a filter of one, these still stop with an error where TLC walks the set (keeping
+  at most a million elements of it): `{e : x \in S}`, `\A` in an action, `\subseteq` as a test, `\cup`
+  and `\`, and whatever needs a function `[x \in S |-> e]` as a whole (comparing it, keeping it in a
+  variable). Such a function can be applied.
+- TLC's bound on a set it constructs (`-maxSetSize`, one million elements) is applied only to what a
+  filter keeps of a set that cannot be built (`SUBSET S` with more than 26 elements in S, a large
+  `kSubset`); other sets may be larger than TLC allows.
 - Reproductions of behaviours fixed during the port are in `test/regress/port/` and run as part of `npm test`.
