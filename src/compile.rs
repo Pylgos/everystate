@@ -750,6 +750,45 @@ pub(crate) fn same_again(n: N) -> bool {
     r
 }
 
+/// `same_again` of `n` where `ctx` gives its local names their meaning: the definitions of a LET
+/// around it and the arguments of the operators it is inside of are looked at too.
+pub(crate) fn same_again_in(n: N, ctx: &C) -> bool {
+    fn value(v: &Value, seen: &mut HashSet<usize>, met: &mut HashSet<usize>) -> bool {
+        match v {
+            Value::Thunk(lz) => met.insert(Rc::as_ptr(lz) as usize) && (impure(lz.e, seen) || context(&lz.ctx, seen, met)),
+            Value::Closure(c) => met.insert(Rc::as_ptr(c) as usize) && (impure(c.body, seen) || context(&c.ctx, seen, met)),
+            Value::DefRef(d) => impure_def(d.def, seen) || context(&d.base, seen, met),
+            Value::LazyFcn(f) => met.insert(Rc::as_ptr(f) as usize) && (impure(f.node, seen) || context(&f.ctx, seen, met)),
+            _ => false,
+        }
+    }
+    fn context(ctx: &C, seen: &mut HashSet<usize>, met: &mut HashSet<usize>) -> bool {
+        let mut c = ctx.as_ref();
+        while let Some(x) = c {
+            if !met.insert(Rc::as_ptr(x) as usize) {
+                return false;
+            }
+            let hit = match &x.val {
+                Bind::Val(v) => value(v, seen, met),
+                Bind::LetLazy { body, .. } => impure(body, seen),
+                Bind::LetOp(d) => impure(&d.body, seen),
+                // (as a LET with an instance inside the expression)
+                Bind::LetInst(_) => true,
+            };
+            if hit || context(&x.base, seen, met) {
+                return true;
+            }
+            c = x.next.as_ref();
+        }
+        false
+    }
+    AGAIN.with(|a| a.set(true));
+    let (mut seen, mut met) = (HashSet::new(), HashSet::new());
+    let r = !(impure(n, &mut seen) || context(ctx, &mut seen, &mut met));
+    AGAIN.with(|a| a.set(false));
+    r
+}
+
 /// `same_again` of a builtin operator.
 pub(crate) fn builtin_same_again(d: &'static Def) -> bool {
     AGAIN.with(|a| a.set(true));

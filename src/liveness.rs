@@ -1774,8 +1774,8 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             checker.onfly = p.onfly(model, &checker);
             // The states are not kept when nothing reads them: no -dump, no check during the search
             // that walks back through expanded states (`Onfly`), and predicates that the search can
-            // evaluate as it goes (`plan`).
-            if !opts.record_graph && checker.onfly.is_none() && checker.can_take_again() {
+            // evaluate as it goes (`plan`). With -lncheck off no check will ask for their values.
+            if !opts.record_graph && checker.onfly.is_none() && lncheck != LnCheck::Off && checker.can_take_again() {
                 checker.bits = p.plan(model, &checker).map(|plan| Box::new(LiveBits::new(plan, real)));
             }
             prepared = Some(Box::new(p));
@@ -2605,7 +2605,7 @@ impl PreparedLiveness {
             let a = &self.atoms[id];
             match &a.kind {
                 AtomKind::Expr(e) => {
-                    if !crate::compile::same_again(e) {
+                    if !crate::compile::same_again_in(e, &a.ctx) {
                         return None;
                     }
                     plan.slot[id] = plan.slots.len() as u32;

@@ -2127,12 +2127,24 @@ impl<'a> Checker<'a> {
         if let Some(s) = memo.get(&(id as u32)) {
             return Ok(s.clone());
         }
-        let mut tr = self.trace_to(id);
-        for t in tr.iter_mut() {
-            if let Some(s) = memo.get(&(t.id as u32)) {
-                t.state = s.clone();
+        // the search's way to it, back to the last state on it that is at hand (the states of a
+        // counterexample share most of their ways, which are long in a deep graph)
+        let mut tr = vec![];
+        let mut i = id as u32;
+        loop {
+            let a = self.act[i as usize];
+            let state = match memo.get(&i) {
+                Some(s) => s.clone(),
+                None => self.state_at(i as usize),
+            };
+            let known = !Rc::ptr_eq(&state, &self.empty);
+            tr.push(TraceStep { state, action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
+            i = self.parent[i as usize];
+            if known || i == NO_PARENT {
+                break;
             }
         }
+        tr.reverse();
         // (the search may go on after this: what it counts stays as it is)
         let extra = self.ev.extra_generated.get();
         let r = self.rebuild_trace(&mut tr);
@@ -2175,7 +2187,7 @@ impl<'a> Checker<'a> {
     /// reads the states the search has left behind: a state that was released can be found again.
     pub(crate) fn can_take_again(&self) -> bool {
         let m = self.model;
-        self.ext.is_none() && self.tlog.is_none() && preds_of(m).iter().all(|p| crate::compile::same_again(p.e)) && m.actions.iter().all(|a| crate::compile::same_again(a.e))
+        self.ext.is_none() && self.tlog.is_none() && preds_of(m).iter().all(|p| crate::compile::same_again_in(p.e, &p.ctx)) && m.actions.iter().all(|a| crate::compile::same_again_in(a.e, &a.ctx))
     }
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {

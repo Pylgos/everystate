@@ -615,14 +615,17 @@ Where the values of the predicates come from is one of two things, decided befor
   deadlock has evaluated the predicates of the states expanded since the last periodic check for
   nothing (EWD840 with N = 7, which deadlocks at 78,376 states after a check at 65,536: 1.0 % more
   instructions; with N = 8, 349,592 states after a check at 262,144: 1.4 % more; with N = 10, 6.7
-  million states after a check at 4.2 million: about 5 % more time).
+  million states after a check at 4.2 million: about 5 % more time). And the states the search has still to
+  expand are values then, not rows of ids: where states share most of their values that is more than
+  all the rows were (Gossip with 482,756 states: 193 MB at the peak instead of 160 MB with one worker).
 
   The states are kept for such a property, and when the formulas have an action-level atom that is not of this kind (an
   explicit `<<A>>_v` or `[A]_v` in a property, fairness of an action that is not made of actions of
   `Next`, or under an INSTANCE), fairness together with a CONSTRAINT or ACTION_CONSTRAINT (a
   successor outside the model enables an action and is not a step), a predicate that may have an
-  effect or give another value when evaluated again, a property checked during the search by `Onfly`
-  (it walks back through expanded states), `-dump`, a state store, `Trace`, simulation, or when
+  effect or give another value when evaluated again (`compile::same_again_in`: what its LET
+  definitions and arguments stand for counts too), a property checked during the search by `Onfly`
+  (it walks back through expanded states), `-lncheck off` (no check will ask), `-dump`, a state store, `Trace`, simulation, or when
   taking a step again may have an effect ("Which states are kept"). `test/liveness.test.ts` compares
   the two on the same models.
 

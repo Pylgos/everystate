@@ -5,7 +5,7 @@
    its predicate in it: WF_vars(Step(c)) is decided by the steps the search takes. With `Half` one
    counter may stop for ever, and with `Lazy` all of them may.
    Used by test/liveness.test.ts. *)
-EXTENDS Naturals
+EXTENDS Naturals, TLC
 CONSTANTS N, K, P
 VARIABLES count, last, pad
 vars == <<count, last, pad>>
@@ -24,6 +24,8 @@ Finishes == <>Done
 Grows == \A c \in C : [](count[c] = 1 => <>(pad[1 + (c % P)] = 2))
 \* (a property of the initial states: its predicates are evaluated on kept states, where it asks)
 Starts == last = 0 => <>Done
+\* (a predicate with an effect, which only its LET shows: it is evaluated on kept states too)
+Says == LET Told == PrintT(<<"count", count[1]>>) IN <>[](Told /\ Done)
 View == <<count, pad>>
 NoLimit == TRUE
 ====

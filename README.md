@@ -363,12 +363,16 @@ every state it expands; the states are then not kept either. That holds when the
 are `WF_v` or `SF_v` of actions of the next-state relation with `v` a tuple of variables, the
 properties are built from state predicates and are not of the form `P => F` (a condition on the
 initial state), and the model has no CONSTRAINT beside fairness: the steps of the search then say
-where each action is enabled and taken. Otherwise, and with `-dump`,
-the states are all in memory too, in a compact form: a state is four bytes per variable, with every
+where each action is enabled and taken. Otherwise, and with `-dump` or a predicate that prints or
+sets a register, the states are all in memory too, in a compact form: a state is four bytes per variable, with every
 distinct value of a variable kept once. The check of the properties itself holds the product of the
-graph and the properties' automaton for one branch at a time, which is then the larger part. A model of 482,756 states with large states (vector clocks, a set of messages, a
-history per node) and two properties peaks at 160 MB with one worker and 236 MB with four; one of
-1,267,765 small states, 6.5 million steps and six branches at 662 MB and 727 MB. The states of a
+graph and the properties' automaton for one branch at a time, which is then the larger part. Two
+models whose states are not kept: one of 482,756 states with large states (vector clocks, a set of
+messages, a history per node) and two properties peaks at 193 MB with one worker and 227 MB with
+four (160 MB and 236 MB when its states were kept in the compact form: states that share most of
+their values cost less that way than the states the search has still to expand do as values); one of
+1,267,765 small states, 6.5 million steps and six branches at 558 MB and 630 MB (662 MB and 727 MB
+before). With `-lncheck off` the search evaluates no predicate and keeps the states. The states of a
 specification that reads `TLCExt!Trace` are kept in memory as well.
 
 ## Not supported
