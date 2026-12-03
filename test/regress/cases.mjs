@@ -135,6 +135,18 @@ export const cases = [
   { name: 'issue49-function-over-a-filter-in-a-step', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, FiniteSets, FiniteSetsExt', "VARIABLES x, r\nOf(n) == [s \\in {t \\in kSubset(10, 1..30) : n + 1 \\in t} |-> Cardinality(s)]\nInit == x = 0 /\\ r = [f |-> 0]\nNext == /\\ x < 2\n        /\\ x' = x + Of(x)[1..10] - 9\n        /\\ r' = [f |-> [Of(x) EXCEPT ![1..10] = x][1..10] + [a |-> Of(x)].a[(1..9) \\cup {30}]]") },
   // issue 60: after a run without a violation, CounterExample is the empty graph and its trace is empty
   { name: 'issue60-counterexample-of-a-clean-run', cfg: 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, TLC, TLCExt', "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == CounterExample = [action |-> {}, state |-> {}] /\\ ToTrace(CounterExample) = <<>>") },
+  // recursive operators are compiled as functions, and a function handed to one is applied point by point:
+  // the values, the cells the step cache notes, and the errors are those of the tree-walker and of TLC
+  { name: 'recursive-operators', file: 'Recursive.tla' },
+  { name: 'recursive-operator-reads-in-the-step-cache', file: 'RecursiveCache.tla' },
+  ...Object.entries({
+    'outside-the-domain': 'f[i \\in 0..2] == i + x\nRECURSIVE S(_, _)\nS(g, k) == IF k = 0 THEN g[0] ELSE g[k] + S(g, k - 1)\nInv == S(f, x) >= 0',
+    'wrong-number-of-arguments': 'f[i \\in 0..5, j \\in 0..1] == i + x\nAp(g, k) == g[k, 0]\nAp1(g, k) == g[k]\nInv == Ap(f, x) >= 0 /\\ (x < 2 \\/ Ap1(f, x) >= 0)',
+    'not-a-boolean': 'RECURSIVE B(_)\nB(k) == IF k = 0 THEN 7 ELSE B(k - 1)\nInv == x < 2 \\/ B(x)',
+  }).map(([n, defs]) => ({ name: 'recursive-operator-error-' + n, cfg: INV, tla: m('T', 'Naturals', `VARIABLE x\n${defs}\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1`) })),  // a function left unevaluated for `f[1]` is not the value of `f` anywhere else, and one that reads the next
+  // state is not kept from one next state to another
+  { name: 'function-parameter-applied-and-used-whole', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals', "VARIABLES x, y, z\nF[i \\in {1, 2}] == x + i\nRECURSIVE R(_, _)\nR(f, k) == IF k = 0 THEN (IF f[1] > 0 THEN f ELSE <<>>) ELSE R(f, k - 1)\nOp(f) == f[1] > 0 /\\ y' = f\nInit == x = 0 /\\ y = <<>> /\\ z = <<>>\nNext == Op(F) /\\ z' = R(F, 2) /\\ x' = (x + 1) % 3") },
+  { name: 'function-of-the-next-state-as-an-argument', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals', "VARIABLES x, y\nF[i \\in {1, 2}] == x' + i\nOp(a) == \\E v \\in {1, 2} : x' = v /\\ a > 2 /\\ y' = a\nInit == x = 0 /\\ y = 0\nNext == Op(F[1])") },
   // issue 43: an invariant found true is not evaluated again inside a later one that names it
   // (`Small == TypeOK /\ ...` after TypeOK). The result is that of evaluating both: the later one fails
   // where the earlier holds; the earlier one fails, in either order; named inside a quantifier, under a
