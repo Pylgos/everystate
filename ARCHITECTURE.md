@@ -105,7 +105,7 @@ the string table and the settings as well as for the memory.
 | `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. |
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |
 | `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
-| `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
+| `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the predicates evaluated during the search so that the states need not be kept (`LivePlan`, `LiveBits`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
 | `src/simulate.rs` | `-simulate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns): states, what Print and PrintT print, and the values in the messages that are worded as TLC's (`pfmt`). |
@@ -431,9 +431,11 @@ traces are the same with any number of workers. There are two ways:
 
 - In general (`Par::level`), candidates come as bytes and the main thread merges them in state order,
   each chunk as soon as it and every chunk before it are whole, while the workers still run (the set has
-  one writer and many readers), the rest at the end of the level. With a recorded graph the main thread
-  first turns the states of the levels before into rows of ids (`to_rows`, "Which states are kept"),
-  so that only the level being expanded is held as bytes.
+  one writer and many readers), the rest at the end of the level. With a recorded graph whose states
+  are kept, the main thread first turns the states of the levels before into rows of ids (`to_rows`,
+  "Which states are kept"), so that only the level being expanded is held as bytes. With temporal
+  properties whose predicates the search evaluates (`Checker::bits`), the workers evaluate them in
+  each state they expand and send the values with the chunk (`ChunkOut::live`, `aux`).
 - In the flat case with the step cache on (`Par::level_ids`), states cross threads as one number per
   variable (`Dict`: a value gets a number the first time a thread sends it, and each worker keeps ids
   by number, `Nums`), and workers expand on ids. `Firsts`, a table of the level's new fingerprints with
@@ -462,10 +464,13 @@ So unless something else will read the states, the search does not keep them (`C
   next state's fingerprint. That is the state the search stored, because it stored the first state it
   met with that fingerprint; a state is told apart from another with the same VIEW or under SYMMETRY
   by coming first, and from one outside a CONSTRAINT by being inside it.
-- **When states are kept instead.** With the recorded graph (temporal properties, `-dump`), with a state
-  store, when the initial predicate, an action, a constraint or the VIEW may have an effect
-  (`compile::may_have_effect`: Print, TLCSet, a file, a random choice), since taking a step again would
-  repeat it, and in a model that reads `Trace` (below), which may ask for any state's ancestors.
+- **When states are kept instead.** With the recorded graph of `-dump`, and of temporal properties
+  unless the search evaluates their predicates itself (`Checker::bits`, "Liveness checking": then the
+  states are released as in a safety check, and the graph is recorded with the values of the
+  predicates); with a state store; when the initial predicate, an action, a constraint or the VIEW may
+  have an effect (`compile::may_have_effect`: Print, TLCSet, a file, a random choice), since taking a
+  step again would repeat it; and in a model that reads `Trace` (below), which may ask for any state's
+  ancestors.
 - **The states of a recorded graph** are all kept and read again in any order, so they are kept small:
   as rows of value ids in `Checker::store` (`Checker::rows`), four bytes per variable, with every
   distinct value once in the table of `hashcons`; `states` holds the placeholder for them and
@@ -607,14 +612,70 @@ properties" into a disjunction of branches, each a tableau formula plus possible
 and `<>[]` conditions, as TLC does. A check (`check_group`) builds the product of the state graph and the
 tableau, finds its strongly connected components (edges that break a `<>[]` condition are left out) and
 looks for one that fulfils every promise and every `[]<>` condition; the counterexample is a shortest
-path into the component and a cycle through the witnesses. Predicates, actions and `ENABLED` are
-evaluated on the states themselves, which the checker keeps as rows of ids ("Which states are kept";
-`Liveness::state` builds the one asked for in a state it keeps and uses again, `Checker::state_into`),
-and remembered per state and per edge.
+path into the component and a cycle through the witnesses.
+
+Where the values of the predicates come from is one of two things, decided before the search
+(`PreparedLiveness::plan`, in `model_check`):
+
+- **The states are kept.** Predicates, actions and `ENABLED` are evaluated by the check on the states
+  themselves, when it asks for them, which the checker keeps as rows of ids ("Which states are kept";
+  `Liveness::state` builds the one asked for in a state it keeps and uses again,
+  `Checker::state_into`), and remembered per state and per edge.
+- **The states are not kept** (`Checker::bits`, `LiveBits`), as in TLC, which evaluates every
+  predicate when a state or a step is found and writes only fingerprints, truth values and edges
+  (LiveCheck.addNextState, OrderOfSolution.checkState / checkAction, GraphNode). When a state has
+  been expanded, the thread that expanded it evaluates the state predicates in it, as far as a check
+  can ask for them: the predicates of a tableau particle in order up to the first that is false, a
+  `[]<>` state condition in full (`LivePlan::eval_state`; the check evaluates the same expressions
+  in the same order, so it asks for nothing else). The atoms of `WF_v(A)` and `SF_v(A)` are not
+  evaluated at all. TLC evaluates `<<A>>_v` on every step and its `ENABLED` in every state, for every
+  fairness condition, while a check on kept states evaluates only what it comes to ask; on a model
+  with six conditions that is 13 times as many evaluations and more time than the search takes. But
+  when `A` is a disjunction of actions of the next-state relation (`disjuncts` splits it as
+  `Model::split` splits `Next`; an action is known again by its expression and the values its context
+  binds) and `v` is a tuple of variables, the search has computed both: `<<A>>_v` holds on a step
+  from `s` to `t` iff one of those actions gave `t` as a successor of `s` and a variable of `v`
+  differs, and its `ENABLED` in `s` iff there is such a step (`LiveBits::state_done`; only a step by
+  such an action is asked whether it changes `v`, `LivePlan::step_word`). The graph is
+  recorded there too, with these values, in the arrays the check works on, and not in
+  `Checker::steps`; the states are released once expanded (`lean`). A value that does not fit in a
+  truth value is left open: a predicate whose evaluation failed, a comparison of `v` with `v'` that
+  fails. If a check asks for it, the state is found again (`Checker::state_again`: the steps of the
+  search to it, as for the counterexample of a safety check) and the predicate is evaluated in it,
+  so the failure is reported as on kept states ("An expression that cannot be evaluated":
+  `first_failure` asks in states found again, and `Checker::live_failed` counts the steps up to the
+  state TLC stops at by taking them again). The states of a counterexample are found again in the
+  same way, each by the search's own path to it: that is the state kept for its fingerprint, also
+  under a VIEW or SYMMETRY.
+
+  What this costs and what it saves: the search pays for every predicate in every state, and for a
+  comparison of `v` on every step by an action of a fairness condition; it no longer makes rows of
+  the states, and the check no longer builds states or evaluates `ENABLED`. Where the check on kept
+  states would have asked for few predicates, that is a loss, so one such case is left to it: a
+  property of the form `P => F` with a state predicate `P` (a tableau particle with predicates that
+  only an initial state can be in), which is checked only in the states reached from the initial
+  states where `P` holds. One loss remains: a search that ends with a violated invariant or a
+  deadlock has evaluated the predicates of the states expanded since the last periodic check for
+  nothing (EWD840 with N = 7, which deadlocks at 78,376 states after a check at 65,536: 1.0 % more
+  instructions; with N = 8, 349,592 states after a check at 262,144: 1.4 % more; with N = 10, 6.7
+  million states after a check at 4.2 million: about 5 % more time). And the states the search has still to
+  expand are values then, not rows of ids: where states share most of their values that is more than
+  all the rows were (Gossip with 482,756 states: 193 MB at the peak instead of 160 MB with one worker).
+
+  The states are kept for such a property, and when the formulas have an action-level atom that is not of this kind (an
+  explicit `<<A>>_v` or `[A]_v` in a property, fairness of an action that is not made of actions of
+  `Next`, or under an INSTANCE), fairness together with a CONSTRAINT or ACTION_CONSTRAINT (a
+  successor outside the model enables an action and is not a step), a predicate that may have an
+  effect or give another value when evaluated again (`compile::same_again_in`: what its LET
+  definitions and arguments stand for counts too), a property checked during the search by `Onfly`
+  (it walks back through expanded states), `-lncheck off` (no check will ask), `-dump`, a state store, `Trace`, simulation, or when
+  taking a step again may have an effect ("Which states are kept"). `test/liveness.test.ts` compares
+  the two on the same models.
 
 What a check holds while it runs, beyond the states and the steps: its own copy of the graph without
 repeated steps and with the stuttering step (`e_to`, `e_act`: eight bytes per edge, kept with the
-predicates' values from one periodic check to the next, `Kept`), and for one branch at a time the
+predicates' values from one periodic check to the next, `Kept`; without the states this is the only
+copy, `LiveBits`), a byte per state or edge for every predicate evaluated, and for one branch at a time the
 product graph, which has several times the edges of the state graph: per node its state, particle
 and first edge, per edge the node it leads to and which edge of the state it comes from (`Adj`,
 `Places`: five bytes where a state has at most 256 edges), and the arrays of the component search.
@@ -703,6 +764,17 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
   state a row (`Par::to_rows`) before the sequential loop expands or stores one: `Par::materialize`
   does, wherever it hands a level back. A place that numbers a state in a model that reads `Trace`
   also calls `log_state`.
+- **Temporal properties without the states** (`Checker::bits`): the loop of `Checker::search` and
+  `par::expand` evaluate the row of a state at the same point, when it is expanded
+  (`LivePlan::eval_state`), and give every step in the model its word (`LivePlan::step_word`, and
+  under VIEW or SYMMETRY its class); `Checker::search` and `par::merge_state` hand them to
+  `LiveBits::state_done` once per expanded state, in the order of the state numbers. `state_done`
+  must make the edges that `Liveness::build_graph` makes of recorded steps (one per state reached,
+  or one per step when the states the steps lead to are told apart; then the stuttering step), since
+  the counterexample depends on their order. A worker makes its own `LivePlan` from its own copy of
+  the model, so `PreparedLiveness::new` and `plan` must number atoms and places the same way on every
+  thread. With debug assertions the sequential loop evaluates every derived fairness atom as well and
+  compares (`LivePlan::verify`).
 - **The recorded graph** (`Steps`): `begin` is called once for every expanded state, in the order of the
   state numbers, by the loop of `Checker::search` and by `par::merge_state`, and `push_real` once per
   step when the real successor states are kept. `liveness::build_graph` and `eval_le` rely on it: with

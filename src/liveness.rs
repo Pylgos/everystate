@@ -76,6 +76,29 @@ struct Atom {
     ctx: C,
 }
 
+fn eval_atom(c: &Checker, a: &Atom, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
+    // (for <<A>>_v and its ENABLED the evaluator is prepared exactly as for a predicate)
+    let prime = || {
+        let ev = c.ev;
+        ev.set_state(s, t);
+        ev.init_mode.set(false);
+        ev.prime_depth.set(0);
+        ev.call_depth.set(0);
+        ev.n_assigned.set(0);
+    };
+    match &a.kind {
+        AtomKind::Expr(e) => c.eval_pred_at(e, &a.ctx, s, t),
+        AtomKind::Angle(act, v) => {
+            prime();
+            c.ev.eval_angle(act, v, &a.ctx)
+        }
+        AtomKind::EnabledAngle(act, v) => {
+            prime();
+            c.ev.enabled_angle(act, v, &a.ctx)
+        }
+    }
+}
+
 struct Pem {
     ae_state: Vec<L>,
     ae_action: Vec<L>,
@@ -134,6 +157,10 @@ pub struct Liveness<'a, 'b> {
     /// the temporal parts of the properties, in the order of `Model::live_props`
     props: Vec<L>,
     pub tautology: bool,
+    /// The checker did not keep the states (`LiveBits`): the values of the predicates are in the tables
+    /// already, and a state that is needed after all (an evaluation that failed, the counterexample)
+    /// is found again, by the steps that led the search to it. The states found again so far.
+    again: Option<HashMap<u32, StateRef>>,
 }
 
 impl<'a, 'b> Liveness<'a, 'b> {
@@ -154,6 +181,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             groups: None,
             props: vec![],
             tautology: false,
+            again: None,
         }
     }
 
@@ -492,28 +520,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
     }
 
     fn eval_atom(&self, id: usize, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
-        let a = &self.atoms[id];
-        let c = self.checker;
-        match &a.kind {
-            AtomKind::Expr(e) => c.eval_pred_at(e, &a.ctx, s, t),
-            AtomKind::Angle(act, v) => {
-                // prepare the evaluator exactly as for a predicate, then evaluate <<A>>_v
-                self.prime(s, t);
-                c.ev.eval_angle(act, v, &a.ctx)
-            }
-            AtomKind::EnabledAngle(act, v) => {
-                self.prime(s, t);
-                c.ev.enabled_angle(act, v, &a.ctx)
-            }
-        }
-    }
-    fn prime(&self, s: &StateRef, t: Option<&StateRef>) {
-        let ev = self.checker.ev;
-        ev.set_state(s, t);
-        ev.init_mode.set(false);
-        ev.prime_depth.set(0);
-        ev.call_depth.set(0);
-        ev.n_assigned.set(0);
+        eval_atom(self.checker, &self.atoms[id], s, t)
     }
 
     /// State `s` as values: to evaluate in, or (`next`) to step to. The checker keeps the states as rows
@@ -535,6 +542,33 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 st
             }
         }
+    }
+    /// Without the states (`again`): atom `id` in state `s`, or on its edge `e`, evaluated in states
+    /// found again. The state an edge leads to is the state itself for the stuttering step, which is
+    /// the last edge.
+    #[cold]
+    #[inline(never)]
+    fn eval_again(&mut self, id: usize, s: usize, e: Option<usize>) -> R<bool> {
+        let c = self.checker;
+        let memo = self.again.as_mut().unwrap();
+        let cur = c.state_again(s, memo)?;
+        let Some(e) = e else {
+            c.trace_here(s, &cur);
+            let v = self.eval_atom(id, &cur, None)?;
+            self.state_cache[id][s] = if v { 2 } else { 1 };
+            return Ok(v);
+        };
+        let next = if self.e_act[e] < 0 {
+            cur.clone()
+        } else if c.model.view.is_none() && c.model.symmetry.is_none() {
+            c.state_again(self.e_to[e] as usize, memo)?
+        } else {
+            // (every step in the model is an edge then, in the order of the steps)
+            c.step_again(&cur, e - self.e_start[s] as usize)?
+        };
+        let v = self.eval_atom(id, &cur, Some(&next))?;
+        self.edge_cache[id][e] = if v { 2 } else { 1 };
+        Ok(v)
     }
 
     // Evaluate a non-temporal live expression at a state (and, for action level, along edge `e`).
@@ -567,6 +601,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
+                    if self.again.is_some() {
+                        return self.eval_again(*id, s, None);
+                    }
                     let cur = self.state(s, false);
                     self.checker.trace_here(s, &cur);
                     let v = self.eval_atom(*id, &cur, None)?;
@@ -583,6 +620,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 let hit = self.edge_cache[*id][e];
                 if hit != 0 {
                     return Ok(hit == 2);
+                }
+                if self.again.is_some() {
+                    return self.eval_again(*id, s, Some(e));
                 }
                 // the state the step leads to: the real one where those are kept (the edges of `s` are
                 // then its recorded steps in their order, and the stuttering step last)
@@ -621,7 +661,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                         self.eval_le(x, t, -1)?
                     } else {
                         // (a state that is not expanded yet is not in the graph)
-                        let st = self.checker.state_at(t);
+                        let st = self.shown(t)?;
                         eval_plain(self, x, &st)?
                     };
                     if !holds {
@@ -1325,7 +1365,6 @@ impl<'a, 'b> Liveness<'a, 'b> {
     }
 
     fn counterexample(&mut self, targets: &[(u32, i64)], g: &Graph) -> R<CheckResult> {
-        let c = self.checker;
         let internal = || err::<(Vec<u32>, Vec<u32>)>("error", "internal error: no path while building a liveness counterexample".into());
         let comp = g.comp;
         let cid = g.cid;
@@ -1364,10 +1403,27 @@ impl<'a, 'b> Liveness<'a, 'b> {
             cyc_edges.extend_from_slice(&pe);
         }
         // project onto states
+        let e_act = std::mem::take(&mut self.e_act);
         let act_of = |e: u32| -> Option<usize> {
-            let a = self.e_act[e as usize];
+            let a = e_act[e as usize];
             if a >= 0 { Some(a as usize) } else { None }
         };
+        let r = self.lasso(&pre_nodes, &pre_edges, &cyc_nodes, &cyc_edges, g, &act_of);
+        self.e_act = e_act;
+        r
+    }
+
+    /// State `s` for a counterexample.
+    fn shown(&mut self, s: usize) -> R<StateRef> {
+        match &mut self.again {
+            Some(memo) => self.checker.state_again(s, memo),
+            None => Ok(self.checker.state_at(s)),
+        }
+    }
+
+    /// The counterexample that goes along `pre_nodes` and then round `cyc_nodes`, projected onto states.
+    fn lasso(&mut self, pre_nodes: &[u32], pre_edges: &[u32], cyc_nodes: &[u32], cyc_edges: &[u32], g: &Graph, act_of: &dyn Fn(u32) -> Option<usize>) -> R<CheckResult> {
+        let c = self.checker;
         let mut steps: Vec<TraceStep> = vec![];
         let mut last: i64 = -1;
         for (i, &n) in pre_nodes.iter().enumerate() {
@@ -1375,7 +1431,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             if s == last {
                 continue;
             }
-            steps.push(TraceStep { state: c.state_at(s as usize), action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s });
+            steps.push(TraceStep { state: self.shown(s as usize)?, action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s });
             last = s;
         }
         let loop_start = steps.len() - 1;
@@ -1392,7 +1448,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 have_loop_action = loop_action.is_some();
                 break;
             }
-            steps.push(TraceStep { state: c.state_at(s as usize), action: act_of(cyc_edges[i - 1]), id: s });
+            steps.push(TraceStep { state: self.shown(s as usize)?, action: act_of(cyc_edges[i - 1]), id: s });
             last = s;
         }
         if !have_loop_action && steps.len() - 1 > loop_start && steps[steps.len() - 1].id == steps[loop_start].id {
@@ -1736,7 +1792,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
     drop(live);
     let r = match found {
         Ok(r) => r,
-        Err(e) if evaluation_failed(&e) => Some(c.live_failed(&e, false, Some(sid))),
+        Err(e) if evaluation_failed(&e) => Some(c.live_failed(&e, false, Some(sid), None)),
         Err(e) => Some(c.error(c.describe_err(&e, true), None)),
     };
     ck.onfly = Some(of);
@@ -1759,7 +1815,15 @@ pub(crate) fn periodic(ck: &mut Checker, events: &mut dyn Events) -> Option<Chec
         }
     };
     events.liveness("current", live.branches, ck.depth, ck.generated, n as u64);
-    let found = live.check_upto(ck.model, ck, n);
+    let found = match ck.bits.take() {
+        Some(mut bits) => {
+            assert_eq!(bits.done(), n, "the graph of the states expanded so far");
+            let r = live.check_bits(ck.model, ck, &mut bits);
+            ck.bits = Some(bits);
+            r
+        }
+        None => live.check_upto(ck.model, ck, n),
+    };
     let branches = live.branches;
     ck.live = Some(live);
     match found {
@@ -1778,9 +1842,7 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     let record = opts.record_graph || need_live;
     let lncheck = opts.lncheck;
     let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store });
-    if need_live && (model.view.is_some() || model.symmetry.is_some()) {
-        checker.steps.keep_real(model.vars.len());
-    }
+    let real = model.view.is_some() || model.symmetry.is_some();
     let mut branches = 0;
     // The temporal formulas are normalised before the search starts (errors in them are reported first),
     // on a checker that has no states yet.
@@ -1791,9 +1853,18 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
         Ok(Some(p)) => {
             branches = p.branches;
             checker.onfly = p.onfly(model, &checker);
+            // The states are not kept when nothing reads them: no -dump, no check during the search
+            // that walks back through expanded states (`Onfly`), and predicates that the search can
+            // evaluate as it goes (`plan`). With -lncheck off no check will ask for their values.
+            if !opts.record_graph && checker.onfly.is_none() && lncheck != LnCheck::Off && checker.can_take_again() {
+                checker.bits = p.plan(model, &checker).map(|plan| Box::new(LiveBits::new(plan, real)));
+            }
             prepared = Some(Box::new(p));
             events.liveness("branches", branches, checker.depth, checker.generated, checker.states.len() as u64);
         }
+    }
+    if need_live && real && checker.bits.is_none() {
+        checker.steps.keep_real(model.vars.len());
     }
     if let (LnCheck::Periodic { first }, true) = (lncheck, branches > 0) {
         checker.live = prepared.take();
@@ -1810,7 +1881,15 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             events.liveness("off", branches, checker.depth, checker.generated, checker.states.len() as u64);
         } else {
             events.liveness("start", branches, checker.depth, checker.generated, checker.states.len() as u64);
-            match prepared.take().unwrap().check_upto(model, &checker, checker.states.len()) {
+            let mut p = prepared.take().unwrap();
+            let found = match checker.bits.take() {
+                Some(mut bits) => {
+                    assert_eq!(bits.done(), checker.states.len(), "every state of the graph has been expanded");
+                    p.check_bits(model, &checker, &mut bits)
+                }
+                None => p.check_upto(model, &checker, checker.states.len()),
+            };
+            match found {
                 Ok(Some(r)) => result = r,
                 Ok(None) => {}
                 Err(e) => result = checker.error(checker.describe_err(&e, true), None),
@@ -2001,6 +2080,473 @@ fn counterexample_of(model: &Model, res: &CheckResult) -> R<Value> {
     crate::stdlib::counterexample(nodes, steps)
 }
 
+// ---- Temporal properties without the states ----
+//
+// What TLC does (tlc2/tool/liveness: LiveCheck.addInitState / addNextState, OrderOfSolution.checkState /
+// checkAction, GraphNode, TableauNodePtrTable): it keeps no states for liveness. When a state has been
+// expanded it evaluates the state predicates of the formula in it and the action predicates on each of
+// its steps, and the graph it writes holds fingerprints, those truth values and the edges. A
+// counterexample is a list of fingerprints, and the states are found again by taking the steps again.
+//
+// Here that is what `LiveBits` does, where it costs no more than evaluating on kept states does
+// (`PreparedLiveness::plan` decides; otherwise the states are kept as rows and nothing changes):
+//
+// - The state predicates are evaluated in a state when it has been expanded, by the thread that expanded
+//   it, as far as a check can ask for them: the predicates of a tableau particle in their order up to
+//   the first that is false, a []<> state condition in full. A check asks for nothing else, because it
+//   evaluates the same expressions in the same order with the same values.
+// - WF_v(A) and SF_v(A) need <<A>>_v on every step and its ENABLED in every state. Evaluating them
+//   everywhere is what TLC does, and a check on kept states evaluates far fewer of them. So they are
+//   not evaluated at all: when A is a disjunction of actions of the next-state relation (found the way
+//   `Model::split` finds those: `disjuncts`) and v a tuple of variables, the search has computed both.
+//   <<A>>_v is true of a step from s to t iff one of those actions gave t as a successor of s and a
+//   variable of v differs, and ENABLED <<A>>_v is true in s iff there is such a step. (Without
+//   CONSTRAINT: a successor outside the model enables too, and is not a step.) With any other
+//   action-level atom the model keeps its states.
+// - What does not fit in a truth value is marked (3): a predicate whose evaluation failed, a comparison
+//   of v with v' that failed. If a check asks for it, the state is found again (`Checker::state_again`)
+//   and the predicate evaluated in it, which gives the failure or the value as before.
+// - The counterexample is found again in the same way, each state by the steps that led the search to
+//   it, so it is the one printed when the states are kept.
+
+/// A fairness condition whose atoms are known from the steps of the search.
+struct Derived {
+    /// the atoms ENABLED <<A>>_v and <<A>>_v
+    en: usize,
+    angle: usize,
+    /// by action of the model: is it a disjunct of A?
+    member: Vec<bool>,
+    /// v, as an index into `LivePlan::vs`
+    v: usize,
+}
+
+/// What the search evaluates in every state it has expanded, for the temporal properties.
+pub(crate) struct LivePlan {
+    atoms: Vec<Atom>,
+    /// the predicates of each tableau particle: evaluated in order, up to the first that is false
+    parts: Vec<Vec<L>>,
+    /// []<> state conditions: evaluated in full
+    whole: Vec<L>,
+    /// the state-level atoms of the conditions on steps
+    always: Vec<usize>,
+    /// by atom: its place in the row of a state (`NO_SLOT`: not evaluated by the search)
+    slot: Vec<u32>,
+    /// the atom of each place
+    slots: Vec<usize>,
+    derived: Vec<Derived>,
+    /// the tuples v of the fairness conditions: the variables of each, in the order they are compared
+    vs: Vec<Vec<usize>>,
+    /// by action of the model: the v (a bit each) of the conditions it is an action of; only a step
+    /// by such an action is asked whether it changes v
+    need: Vec<u64>,
+}
+const NO_SLOT: u32 = u32::MAX;
+/// How many different v the word of a step has room for (two bits each, above the 32 of the class).
+const MAX_VS: usize = 16;
+
+/// The disjuncts of the action `e`, as `Model::split` finds the actions of the next-state relation.
+/// (It need not find the same ones: an action is known again by its expression and context.)
+fn disjuncts(ev: &Evaluator, e: N, ctx: &C, depth: usize, out: &mut Vec<(N, C)>) {
+    match &e.e {
+        E::Let { defs, body } => return disjuncts(ev, body, &ev.bind_let(defs, ctx), depth, out),
+        E::App { args, r, .. } => {
+            // (a name of the context too: the A of LET A == ... IN WF_v(A))
+            let builtin = matches!(r.get(), Res::Def(d) if d.resolved().builtin.get().is_some());
+            if !builtin && depth < 100 && args.iter().all(|a| expr_level(ev, a, ctx) == 0) {
+                if let Ok(Some((b, c))) = ev.expand_app(e, ctx) {
+                    return disjuncts(ev, b, &c, depth + 1, out);
+                }
+            }
+        }
+        E::Quant { forall: false, bounds, body } => {
+            let mut ctxs: Vec<C> = vec![];
+            ev.set_state(&StateData::blank(0), None);
+            let r = ev.for_bindings(bounds, ctx, &mut |c| {
+                ctxs.push(c.clone());
+                Ok(false)
+            });
+            if r.is_ok() && !ctxs.is_empty() {
+                for c in &ctxs {
+                    disjuncts(ev, body, c, depth, out);
+                }
+                return;
+            }
+        }
+        E::Op(K::Or, a) => {
+            for d in a {
+                disjuncts(ev, d, ctx, depth, out);
+            }
+            return;
+        }
+        _ => {}
+    }
+    out.push((e, ctx.clone()));
+}
+
+/// Do the two contexts bind the same names to the same values?
+fn same_ctx(ev: &Evaluator, a: &C, b: &C) -> bool {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    loop {
+        let (x, y) = match (&a, &b) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => (x.clone(), y.clone()),
+            _ => return false,
+        };
+        if Rc::ptr_eq(&x, &y) {
+            return true;
+        }
+        if x.name != y.name || x.env != y.env || x.let_head != y.let_head || !same_ctx(ev, &x.base, &y.base) {
+            return false;
+        }
+        match (&x.val, &y.val) {
+            (Bind::Val(p), Bind::Val(q)) => {
+                ev.set_state(&StateData::blank(0), None);
+                match (ev.unthunk(p), ev.unthunk(q)) {
+                    (Ok(p), Ok(q)) if matches!(crate::value::val_eq(&p, &q), Ok(true)) => {}
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        a = x.next.clone();
+        b = y.next.clone();
+    }
+}
+
+/// The variables of `e`, when it is a variable or a tuple of such expressions; false when it is not.
+fn var_tuple(ev: &Evaluator, e: N, ctx: &C, out: &mut Vec<usize>, depth: usize) -> bool {
+    if let Ok(i) = ev.as_var(e, ctx) {
+        if i >= 0 {
+            out.push(i as usize);
+            return true;
+        }
+    }
+    match &e.e {
+        E::Op(K::Tuple, items) => items.iter().all(|x| var_tuple(ev, x, ctx, out, depth)),
+        E::App { args, .. } if args.is_empty() && depth < 100 => match ev.expand_app(e, ctx) {
+            Ok(Some((b, c))) => var_tuple(ev, b, &c, out, depth + 1),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+impl LivePlan {
+    /// The number of places in the row of a state.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn width(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// A state-level atom in a state, by way of the state's row.
+    fn atom(&self, ck: &Checker, id: usize, s: &StateRef, row: &mut [u8]) -> Option<bool> {
+        let k = self.slot[id] as usize;
+        if row[k] == 0 {
+            row[k] = match eval_atom(ck, &self.atoms[id], s, None) {
+                Ok(true) => 2,
+                Ok(false) => 1,
+                Err(_) => 3,
+            };
+        }
+        match row[k] {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+    /// `Liveness::eval_le` of a state-level expression; None when an atom could not be evaluated.
+    fn eval(&self, ck: &Checker, x: &LE, s: &StateRef, row: &mut [u8]) -> Option<bool> {
+        match x {
+            LE::Bool(v) => Some(*v),
+            LE::Not(a, _) => self.eval(ck, a, s, row).map(|v| !v),
+            LE::And(xs, _) => {
+                for y in xs {
+                    if !self.eval(ck, y, s, row)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            LE::Or(xs, _) => {
+                for y in xs {
+                    if self.eval(ck, y, s, row)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            LE::Atom { id, .. } => self.atom(ck, *id, s, row),
+            _ => None,
+        }
+    }
+    /// The row of state `s`, which has just been expanded, appended to `out`: per place 1 = false,
+    /// 2 = true, 3 = the evaluation failed, 0 = no check will ask.
+    pub(crate) fn eval_state(&self, ck: &Checker, s: &StateRef, out: &mut Vec<u8>) {
+        let at = out.len();
+        out.resize(at + self.slots.len(), 0);
+        let row = &mut out[at..];
+        for preds in &self.parts {
+            for x in preds {
+                if self.eval(ck, x, s, row) != Some(true) {
+                    break;
+                }
+            }
+        }
+        for x in &self.whole {
+            self.eval(ck, x, s, row);
+        }
+        for &id in &self.always {
+            self.atom(ck, id, s, row);
+        }
+    }
+    /// What `LiveBits::state_done` needs of the step from `s` to `t` by action `act` besides its
+    /// class: for every v of a fairness condition on that action whether v' = v there (0), not (1), or
+    /// the comparison fails (2), as `Evaluator::unchanged_val` finds it.
+    #[inline(always)]
+    pub(crate) fn step_word(&self, s: &StateRef, t: &StateRef, act: usize) -> u64 {
+        let need = self.need[act];
+        if need == 0 {
+            return 0;
+        }
+        self.compare(s, t, need)
+    }
+    fn compare(&self, s: &StateRef, t: &StateRef, need: u64) -> u64 {
+        let mut w = 0u64;
+        s.with(|a| {
+            t.with(|b| {
+                for (i, v) in self.vs.iter().enumerate() {
+                    if need >> i & 1 == 0 {
+                        continue;
+                    }
+                    let mut c = 0u64;
+                    for &k in v {
+                        match crate::value::val_eq(&b[k], &a[k]) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                c = 1;
+                                break;
+                            }
+                            Err(_) => {
+                                c = 2;
+                                break;
+                            }
+                        }
+                    }
+                    w |= c << (32 + 2 * i);
+                }
+            })
+        });
+        w
+    }
+    /// With debug assertions: what `state_done` derives for the steps of `s` (`succ`, by the actions
+    /// `act`, with the words `aux`) is what the evaluator finds.
+    #[cfg(debug_assertions)]
+    pub(crate) fn verify(&self, ck: &Checker, s: &StateRef, succ: &[StateRef], act: &[u32], aux: &[u64]) {
+        for d in &self.derived {
+            let mut en = 1;
+            for (j, t) in succ.iter().enumerate() {
+                // (the word of a step by an action of the condition says whether v changes)
+                let by = (0..succ.len()).find(|&i| d.member[act[i] as usize] && (i == j || same_state(&succ[i], t)));
+                let c = by.map_or(0, |i| (aux[i] >> (32 + 2 * d.v)) & 3);
+                let val = if c == 0 { 1 } else if c == 1 { 2 } else { 3 };
+                if val == 3 {
+                    en = 3;
+                } else if val == 2 && en != 3 {
+                    en = 2;
+                }
+                if val != 3 {
+                    let real = eval_atom(ck, &self.atoms[d.angle], s, Some(t));
+                    assert!(matches!(real, Ok(r) if r == (val == 2)), "a step of a fairness condition: derived {}, evaluated {:?}", val == 2, real.ok());
+                }
+            }
+            if en != 3 {
+                let real = eval_atom(ck, &self.atoms[d.en], s, None);
+                assert!(matches!(real, Ok(r) if r == (en == 2)), "ENABLED of a fairness condition: derived {}, evaluated {:?}", en == 2, real.ok());
+            }
+        }
+    }
+}
+
+/// Are the two states equal, variable by variable?
+pub(crate) fn same_state(a: &StateRef, b: &StateRef) -> bool {
+    a.with(|x| b.with(|y| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| matches!(crate::value::val_eq(p, q), Ok(true)))))
+}
+
+/// The numbers seen among the steps of one state, less a few: `seen` says no only of a number it was
+/// not given before, so that most steps need not be compared with the ones before them.
+#[derive(Default)]
+pub(crate) struct Filter([u64; 4]);
+impl Filter {
+    #[inline(always)]
+    fn bit(x: u64) -> (usize, u64) {
+        let h = x.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        ((h >> 6) as usize, 1 << (h & 63))
+    }
+    /// May `x` have been given before? It is given now.
+    #[inline(always)]
+    pub(crate) fn seen(&mut self, x: u64) -> bool {
+        let (i, b) = Filter::bit(x);
+        let was = self.0[i] & b != 0;
+        self.0[i] |= b;
+        was
+    }
+}
+
+/// The graph and the values of the predicates, for a search that does not keep its states: extended
+/// by every state that has been expanded (`state_done`), and read by the checks (`check_bits`).
+pub(crate) struct LiveBits {
+    pub(crate) plan: LivePlan,
+    /// every step in the model is an edge of its own: the state it leads to need not be the one kept
+    /// for its fingerprint (VIEW, SYMMETRY)
+    pub(crate) real: bool,
+    /// as in `Liveness`, for the states expanded so far (`e_start` without its last entry)
+    s: usize,
+    e_start: Vec<u32>,
+    e_to: Vec<u32>,
+    e_act: Vec<i32>,
+    state_cache: Vec<Vec<u8>>,
+    edge_cache: Vec<Vec<u8>>,
+    /// The state being expanded, for `state_done`: its row (`LivePlan::eval_state`) and its steps in the
+    /// model, in order: the state each leads to, its action, and its word: the class in the low half
+    /// (with `real`: the first step of this state to the same state) and `LivePlan::step_word`.
+    pub(crate) row: Vec<u8>,
+    pub(crate) to: Vec<u32>,
+    pub(crate) act: Vec<u32>,
+    pub(crate) aux: Vec<u64>,
+    /// scratch of `state_done`: the states reached so far with their edges, and the steps on which
+    /// some v changes (the edge, or with `real` the class; the upper half of the word; the action)
+    first: Vec<(u32, u32, u32)>,
+    marked: Vec<(u32, u32, u32)>,
+    /// with `real`: the states the steps so far lead to (for the search, which finds the classes)
+    pub(crate) seen: Filter,
+}
+impl LiveBits {
+    pub(crate) fn new(plan: LivePlan, real: bool) -> LiveBits {
+        let n = plan.atoms.len();
+        LiveBits { plan, real, s: 0, e_start: vec![], e_to: vec![], e_act: vec![], state_cache: vec![vec![]; n], edge_cache: vec![vec![]; n], row: vec![], to: vec![], act: vec![], aux: vec![], first: vec![], marked: vec![], seen: Filter::default() }
+    }
+    /// The number of states expanded so far.
+    pub(crate) fn done(&self) -> usize {
+        self.s
+    }
+    /// State `sid` has been expanded: `row`, `to`, `act` and `aux` are its own (and are emptied). Its
+    /// edges are those `Liveness::build_graph` makes of recorded steps: without `real` one per state
+    /// reached, then the stuttering step unless the state reaches itself.
+    pub(crate) fn state_done(&mut self, sid: usize) {
+        assert_eq!(sid, self.s, "the states of the graph are expanded in the order of their numbers");
+        let n = self.to.len();
+        self.e_start.push(self.e_to.len() as u32);
+        for (k, &id) in self.plan.slots.iter().enumerate() {
+            // (an evaluation that failed is one the check makes again, if it asks: 0)
+            self.state_cache[id].push(if self.row[k] == 3 { 0 } else { self.row[k] });
+        }
+        let (real, e0) = (self.real, self.e_to.len());
+        let (to, act, aux, marked) = (&self.to[..], &self.act[..], &self.aux[..], &mut self.marked);
+        marked.clear();
+        self.seen = Filter::default();
+        // (this is run for every step of the search: one pass, and room for the edges at once)
+        self.e_to.resize(e0 + n + 1, 0);
+        self.e_act.resize(e0 + n + 1, 0);
+        let (e_to, e_act) = (&mut self.e_to[e0..], &mut self.e_act[e0..]);
+        let mut edges = 0;
+        let (mask, stamp) = ((2 * n + 2).next_power_of_two().max(8) - 1, sid as u32 + 1);
+        if real {
+            e_to[..n].copy_from_slice(to);
+            for ((e, &a), &w) in e_act.iter_mut().zip(act).zip(aux) {
+                *e = a as i32;
+                if w >> 32 != 0 {
+                    marked.push((w as u32, (w >> 32) as u32, a));
+                }
+            }
+            edges = n;
+        } else {
+            // an edge for the first step to each state, by a table of the states reached (an entry is
+            // of this state if it has its stamp) with the place of the edge
+            if self.first.len() <= mask {
+                self.first.resize(mask + 1, (0, 0, 0));
+            }
+            let first = &mut self.first[..=mask];
+            for ((&t, &a), &w) in to.iter().zip(act).zip(aux) {
+                let mut h = (t.wrapping_mul(0x9e37_79b1) >> 16) as usize & mask;
+                let edge = loop {
+                    let e = &mut first[h];
+                    if e.0 != stamp {
+                        *e = (stamp, t, edges as u32);
+                        e_to[edges] = t;
+                        e_act[edges] = a as i32;
+                        edges += 1;
+                        break edges - 1;
+                    }
+                    if e.1 == t {
+                        break e.2 as usize;
+                    }
+                    h = (h + 1) & mask;
+                };
+                if w >> 32 != 0 {
+                    marked.push((edge as u32, (w >> 32) as u32, a));
+                }
+            }
+        }
+        // the stuttering step, unless the state reaches itself
+        let me = !real && {
+            let mut h = ((sid as u32).wrapping_mul(0x9e37_79b1) >> 16) as usize & mask;
+            loop {
+                let e = self.first[h];
+                if e.0 != stamp {
+                    break false;
+                }
+                if e.1 == sid as u32 {
+                    break true;
+                }
+                h = (h + 1) & mask;
+            }
+        };
+        if !me {
+            e_to[edges] = sid as u32;
+            e_act[edges] = -1;
+            edges += 1;
+        }
+        self.e_to.truncate(e0 + edges);
+        self.e_act.truncate(e0 + edges);
+        for d in &self.plan.derived {
+            // <<A>>_v holds on the edges to a state that an action of A leads to with v changed
+            // (steps of one class are steps between the same two states), and on no other; `marked`
+            // are the steps whose word says that some v changes
+            let cache = &mut self.edge_cache[d.angle];
+            let c0 = cache.len();
+            cache.resize(c0 + edges, 1);
+            let mut en = 1;
+            for &(at, w, a) in marked.iter() {
+                let c = (w >> (2 * d.v) & 3) as u8;
+                if c == 0 || !d.member[a as usize] {
+                    continue;
+                }
+                // (a comparison that fails: 0, and the check evaluates the step or the state itself
+                // if it asks; whether the evaluator meets the failure decides)
+                let val = if c == 2 { 0 } else { 2 };
+                if real {
+                    for i in (0..n).filter(|&i| aux[i] as u32 == at) {
+                        cache[c0 + i] = val;
+                    }
+                } else {
+                    cache[c0 + at as usize] = val;
+                }
+                if c == 2 {
+                    en = 0;
+                } else if en != 0 {
+                    en = 2;
+                }
+            }
+            self.state_cache[d.en].push(en);
+        }
+        self.s += 1;
+        self.row.clear();
+        self.to.clear();
+        self.act.clear();
+        self.aux.clear();
+    }
+}
+
 /// The temporal formulas of a model, normalised once so that many small graphs (the behaviours of
 /// simulation mode) can be checked against them.
 pub struct PreparedLiveness {
@@ -2082,11 +2628,139 @@ impl PreparedLiveness {
         Some(Box::new(Onfly { atoms: self.atoms.clone(), groups, props: self.props.clone() }))
     }
 
+    /// What a search that does not keep its states evaluates for these formulas (`LiveBits`); None
+    /// when it has to keep them: a predicate on steps that the steps of the search do not decide, or
+    /// one that may not be evaluated at another time or more often than a check would.
+    pub(crate) fn plan<'a>(&self, model: &'a Model, checker: &Checker<'a>) -> Option<LivePlan> {
+        let ev = model.ev;
+        let mut live = Liveness::new(model, checker);
+        live.atoms = self.atoms.clone();
+        let n = self.atoms.len();
+        let mut plan = LivePlan { atoms: vec![], parts: vec![], whole: vec![], always: vec![], slot: vec![NO_SLOT; n], slots: vec![], derived: vec![], vs: vec![], need: vec![] };
+        let mut steps: Vec<L> = vec![];
+        for g in &self.groups {
+            let t = live.build_tableau(&g.tf).ok()?;
+            // A particle with predicates that only an initial state can be in (P => F): a check on
+            // kept states evaluates the predicates of F only in the states reached from the initial
+            // states where P holds, which may be few; here they would be evaluated in every state.
+            fn asks(x: &LE) -> bool {
+                match x {
+                    LE::Bool(_) => false,
+                    LE::Not(a, _) => asks(a),
+                    LE::And(xs, _) | LE::Or(xs, _) => xs.iter().any(|y| asks(y)),
+                    _ => true,
+                }
+            }
+            if t.init.iter().any(|&i| t.parts[i].preds.iter().any(|x| asks(x)) && !t.parts.iter().any(|p| p.succ.contains(&i))) {
+                return None;
+            }
+            for p in t.parts {
+                if !p.preds.is_empty() {
+                    plan.parts.push(p.preds);
+                }
+            }
+            for pem in &g.pems {
+                plan.whole.extend(pem.ae_state.iter().cloned());
+                steps.extend(pem.ae_action.iter().chain(&pem.ea).cloned());
+            }
+        }
+        // the atoms of an expression; false if one of them is at the level of actions (`on_steps`:
+        // unless it is one of a fairness condition)
+        fn atoms_of(x: &LE, on_steps: bool, kinds: &[Atom], out: &mut Vec<usize>) -> bool {
+            match x {
+                LE::Bool(_) => true,
+                LE::Atom { id, lvl } => {
+                    out.push(*id);
+                    match &kinds[*id].kind {
+                        AtomKind::Expr(_) => *lvl <= 1,
+                        _ => on_steps,
+                    }
+                }
+                LE::Not(a, _) => atoms_of(a, on_steps, kinds, out),
+                LE::And(xs, _) | LE::Or(xs, _) => xs.iter().all(|y| atoms_of(y, on_steps, kinds, out)),
+                LE::Always(_) | LE::Eventually(_) => false,
+            }
+        }
+        let (mut in_states, mut in_steps) = (vec![], vec![]);
+        if !plan.parts.iter().flatten().chain(&plan.whole).all(|x| atoms_of(x, false, &self.atoms, &mut in_states)) || !steps.iter().all(|x| atoms_of(x, true, &self.atoms, &mut in_steps)) {
+            return None;
+        }
+        let constrained = !model.constraints.is_empty() || !model.action_constraints.is_empty();
+        for (k, id) in in_states.iter().map(|id| (false, *id)).chain(in_steps.iter().map(|id| (true, *id))) {
+            if plan.slot[id] != NO_SLOT || plan.derived.iter().any(|d| d.en == id || d.angle == id) {
+                continue;
+            }
+            let a = &self.atoms[id];
+            match &a.kind {
+                AtomKind::Expr(e) => {
+                    if !crate::compile::same_again_in(e, &a.ctx) {
+                        return None;
+                    }
+                    plan.slot[id] = plan.slots.len() as u32;
+                    plan.slots.push(id);
+                    if k {
+                        plan.always.push(id);
+                    }
+                }
+                AtomKind::Angle(act, v) | AtomKind::EnabledAngle(act, v) => {
+                    // the two atoms of a fairness condition are made together (`to_live`)
+                    let en = if matches!(a.kind, AtomKind::Angle(..)) { id.checked_sub(1)? } else { id };
+                    match (&self.atoms[en].kind, &self.atoms.get(en + 1)?.kind) {
+                        (AtomKind::EnabledAngle(a1, v1), AtomKind::Angle(a2, v2)) if std::ptr::eq(*a1, *a2) && std::ptr::eq(*v1, *v2) => {}
+                        _ => return None,
+                    }
+                    if constrained || base_of(&a.ctx).is_some() {
+                        return None;
+                    }
+                    let mut vars = vec![];
+                    if !var_tuple(ev, v, &a.ctx, &mut vars, 0) {
+                        return None;
+                    }
+                    let vi = match plan.vs.iter().position(|x| *x == vars) {
+                        Some(i) => i,
+                        None => {
+                            plan.vs.push(vars);
+                            plan.vs.len() - 1
+                        }
+                    };
+                    let mut ds = vec![];
+                    disjuncts(ev, act, &a.ctx, 0, &mut ds);
+                    let mut member = vec![false; model.actions.len()];
+                    for (e, c) in &ds {
+                        let mut any = false;
+                        for (i, ma) in model.actions.iter().enumerate() {
+                            if std::ptr::eq(*e, ma.e) && same_ctx(ev, c, &ma.ctx) {
+                                member[i] = true;
+                                any = true;
+                            }
+                        }
+                        if !any {
+                            return None;
+                        }
+                    }
+                    plan.derived.push(Derived { en, angle: en + 1, member, v: vi });
+                }
+            }
+        }
+        if plan.vs.len() > MAX_VS {
+            return None;
+        }
+        plan.need = (0..model.actions.len()).map(|a| plan.derived.iter().filter(|d| d.member[a]).fold(0, |m, d| m | 1 << d.v)).collect();
+        plan.atoms = self.atoms.clone();
+        Some(plan)
+    }
+
+    /// `check_upto` for a search that did not keep its states, on the graph of the states it has
+    /// expanded.
+    pub(crate) fn check_bits<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, bits: &mut LiveBits) -> R<Option<CheckResult>> {
+        self.check_graph(model, checker, 0, Some(bits), true)
+    }
+
     /// Checks the graph recorded in `checker` (states, successors, initial states). Nothing is carried
     /// over from an earlier call: simulation calls this with a new graph every time.
     pub fn check<'a>(&mut self, model: &'a Model, checker: &Checker<'a>) -> R<Option<CheckResult>> {
         self.kept = Kept::default();
-        let r = self.check_graph(model, checker, checker.states.len(), false);
+        let r = self.check_graph(model, checker, checker.states.len(), None, false);
         self.kept = Kept::default();
         r
     }
@@ -2097,10 +2771,11 @@ impl PreparedLiveness {
     /// A predicate that cannot be evaluated is reported as TLC reports it, from where its search
     /// stops at it (`Liveness::first_failure`, `Checker::live_failed`).
     pub fn check_upto<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, limit: usize) -> R<Option<CheckResult>> {
-        self.check_graph(model, checker, limit, true)
+        self.check_graph(model, checker, limit, None, true)
     }
-    /// `searched`: the graph is that of a breadth-first search.
-    fn check_graph<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, limit: usize, searched: bool) -> R<Option<CheckResult>> {
+    /// The check of `check_upto`, or with `bits` of `check_bits`. `searched`: the graph is that of a
+    /// breadth-first search.
+    fn check_graph<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, limit: usize, mut bits: Option<&mut LiveBits>, searched: bool) -> R<Option<CheckResult>> {
         if self.groups.is_empty() {
             return Ok(None);
         }
@@ -2108,14 +2783,36 @@ impl PreparedLiveness {
         live.atoms = std::mem::take(&mut self.atoms);
         live.atom_ids = std::mem::take(&mut self.atom_ids);
         live.props = self.props.clone();
-        let k = std::mem::take(&mut self.kept);
-        live.s = k.s;
-        live.e_start = k.e_start;
-        live.e_to = k.e_to;
-        live.e_act = k.e_act;
-        live.state_cache = k.state_cache;
-        live.edge_cache = k.edge_cache;
-        live.build_graph(limit);
+        match &mut bits {
+            Some(bits) => {
+                live.again = Some(HashMap::new());
+                live.s = bits.s;
+                live.e_start = std::mem::take(&mut bits.e_start);
+                live.e_start.push(bits.e_to.len() as u32);
+                live.e_to = std::mem::take(&mut bits.e_to);
+                live.e_act = std::mem::take(&mut bits.e_act);
+                live.state_cache = std::mem::take(&mut bits.state_cache);
+                live.edge_cache = std::mem::take(&mut bits.edge_cache);
+                // (the table of a predicate that an earlier check had to evaluate itself)
+                let e_count = live.e_to.len();
+                for v in live.state_cache.iter_mut().filter(|v| !v.is_empty()) {
+                    v.resize(live.s, 0);
+                }
+                for v in live.edge_cache.iter_mut().filter(|v| !v.is_empty()) {
+                    v.resize(e_count, 0);
+                }
+            }
+            None => {
+                let k = std::mem::take(&mut self.kept);
+                live.s = k.s;
+                live.e_start = k.e_start;
+                live.e_to = k.e_to;
+                live.e_act = k.e_act;
+                live.state_cache = k.state_cache;
+                live.edge_cache = k.edge_cache;
+                live.build_graph(limit);
+            }
+        }
         let mut found = Ok(None);
         for g in &self.groups {
             match live.check_group(&g.tf, &g.pems) {
@@ -2128,15 +2825,28 @@ impl PreparedLiveness {
         }
         if searched && matches!(&found, Err(e) if evaluation_failed(e)) {
             if let Err(e) = std::mem::replace(&mut found, Ok(None)) {
-                found = Ok(Some(match live.first_failure(&self.groups) {
-                    Some((init, s, e)) => checker.live_failed(&e, init, Some(s)),
-                    None => checker.live_failed(&e, false, None),
+                let at = live.first_failure(&self.groups);
+                // (without the states: they are found again, and the states reached are those of the edges)
+                let reached = |s: usize| live.e_to[..live.e_start[s + 1] as usize].iter().max().map_or(0, |&t| t as usize + 1);
+                found = Ok(Some(match at {
+                    Some((init, s, e)) => checker.live_failed(&e, init, Some(s), live.again.as_mut().map(|memo| (memo, if init { 0 } else { reached(s) }))),
+                    None => checker.live_failed(&e, false, None, None),
                 }));
             }
         }
         self.atoms = live.atoms;
         self.atom_ids = live.atom_ids;
-        self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, state_cache: live.state_cache, edge_cache: live.edge_cache };
+        match bits {
+            Some(bits) => {
+                live.e_start.pop();
+                bits.e_start = live.e_start;
+                bits.e_to = live.e_to;
+                bits.e_act = live.e_act;
+                bits.state_cache = live.state_cache;
+                bits.edge_cache = live.edge_cache;
+            }
+            None => self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, state_cache: live.state_cache, edge_cache: live.edge_cache },
+        }
         found
     }
 }
