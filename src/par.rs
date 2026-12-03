@@ -253,6 +253,10 @@ struct ChunkOut {
     by_group: Vec<Vec<(u64, u32)>>,
     /// id mode: the candidates as numbers (`Dict`), `nv` per entry, instead of `bytes`
     nums: Vec<u32>,
+    /// temporal properties without the states (`LiveBits`): per state its row, and per entry the word
+    /// of its step
+    live: Vec<u8>,
+    aux: Vec<u64>,
 }
 /// Who found each fingerprint first in a level, as far as the workers can tell while they expand it
 /// (id mode, `Par::level_ids`): fingerprint -> the smallest position (state of the level, successor)
@@ -399,6 +403,10 @@ struct Flags {
     record: bool,
     /// ... and the successor states themselves (liveness under VIEW or SYMMETRY)
     keep_states: bool,
+    /// the workers evaluate the predicates of the temporal properties (`Checker::bits`); with `real`,
+    /// they also tell the steps of a state apart by the states they lead to
+    bits: bool,
+    real: bool,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
@@ -483,6 +491,16 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
         }
     };
     let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
+    let mut scratch = Scratch::default();
+    if flags.bits {
+        // this thread's copy of what the main thread has (`liveness::model_check`): the same
+        // formulas, normalised in the same way
+        scratch.live = crate::liveness::PreparedLiveness::new(&model, &ck).ok().flatten().and_then(|p| p.plan(&model, &ck));
+        if scratch.live.is_none() {
+            let _ = tx.send(FromWorker::Ready(Err("a worker could not prepare the temporal properties".into())));
+            return;
+        }
+    }
     if let Some(what) = take_impure() {
         let _ = tx.send(FromWorker::Ready(Err(format!("loading the specification uses {}", what))));
         return;
@@ -493,7 +511,6 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
     let mut de = De::default();
     let mut succs: Vec<StateRef> = vec![];
     let mut acts: Vec<u32> = vec![];
-    let mut scratch = Scratch::default();
     let mut sbuf: Vec<u8> = vec![];
     let nvars = model.vars.len();
     let idmode = ck.is_flat() && !flags.record && ck.caching();
@@ -531,7 +548,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     break;
                 }
                 let end = (start + job.chunk).min(n);
-                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![] };
+                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
@@ -561,6 +578,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                         de.state(sb, nvars)
                     };
                     let mark = (out.ent.len(), out.bytes.len(), out.nums.len());
+                    let live_mark = (out.live.len(), out.aux.len());
                     let firsts = job.firsts.as_ref().map(|f| (f, i as u64));
                     let numbers = job.dict.as_deref().map(|d| (d, if lazy { xs } else { None }));
                     let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, fps, &mut local, firsts, numbers, &mut de, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
@@ -576,6 +594,8 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                         out.ent.truncate(mark.0);
                         out.bytes.truncate(mark.1);
                         out.nums.truncate(mark.2);
+                        out.live.truncate(live_mark.0);
+                        out.aux.truncate(live_mark.1);
                         for g in out.by_group.iter_mut() {
                             while g.last().is_some_and(|x| x.1 as usize >= mark.0) {
                                 g.pop();
@@ -684,6 +704,9 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
     let extra = ev.extra_generated.replace(0);
     let first = out.ent.len();
     var_spans(sb, ck.model.vars.len(), &mut scratch.spans);
+    scratch.live_fp.clear();
+    scratch.live_at.clear();
+    scratch.live_seen = Default::default();
     for i in 0..succs.len() {
         let t = &succs[i];
         let act = acts[i];
@@ -724,6 +747,18 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                     return Some(Event::Fallback(UNSENDABLE.into()));
                 }
                 out.ent.push(Ent { fp: word, act, kind, len: (out.bytes.len() - mark) as u32 });
+                if let Some(plan) = &scratch.live {
+                    // (the class of the step: see `LiveBits`; the merge finds it by the ids otherwise)
+                    let n = scratch.live_fp.len();
+                    let mut class = 0;
+                    if flags.real {
+                        let before = if scratch.live_seen.seen(fp) { (0..n).find(|&j| scratch.live_fp[j] == fp && crate::liveness::same_state(&succs[scratch.live_at[j]], t)) } else { None };
+                        class = before.unwrap_or(n);
+                        scratch.live_fp.push(fp);
+                        scratch.live_at.push(i);
+                    }
+                    out.aux.push(plan.step_word(s, t, act as usize) | class as u64);
+                }
             }
         }
         if unseen && ck.broken_invariant(t, None).is_some() {
@@ -738,6 +773,11 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
     }
     if succs.is_empty() && flags.check_deadlock {
         return Some(Event::Check);
+    }
+    if let Some(plan) = &scratch.live {
+        // the state is expanded: the predicates of the temporal properties in it, as the sequential
+        // loop evaluates them at this point
+        plan.eval_state(ck, s, &mut out.live);
     }
     out.src.push((succs.len() as u64 + extra, (out.ent.len() - first) as u32));
     None
@@ -1073,6 +1113,12 @@ struct Scratch {
     blank: Option<StateRef>,
     /// with action properties: the successor of the step being looked at
     step: Option<StateRef>,
+    /// temporal properties without the states: what to evaluate, and of the steps of the state being
+    /// expanded the fingerprints and the places among its successors
+    live: Option<crate::liveness::LivePlan>,
+    live_fp: Vec<u64>,
+    live_at: Vec<usize>,
+    live_seen: crate::liveness::Filter,
 }
 /// Whether a worker interns the values of a candidate (`Rows::interned`) to ask the memos of the
 /// invariants about it. The search on one thread interns them anyway when it keeps the state; a worker
@@ -1271,7 +1317,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
     ck.generated += generated;
-    if record {
+    if record && ck.bits.is_none() {
         ck.steps.begin(sid);
     }
     let mut fresh = 0u32;
@@ -1300,10 +1346,20 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
             DUP => get(e.fp).expect("parallel search: a duplicate without its original"),
             _ => e.fp as u32,
         };
-        if record {
+        if let Some(b) = &mut ck.bits {
+            b.to.push(id);
+            b.act.push(e.act);
+            b.aux.push(c.aux[at.ent - 1]);
+        } else if record {
             ck.steps.push(id, e.act);
             ck.steps.push_real(|| de.borrow_mut().state(bytes, nvars));
         }
+    }
+    if let Some(b) = &mut ck.bits {
+        // (as the sequential loop, when a state is expanded)
+        let w = b.plan.width();
+        b.row.extend_from_slice(&c.live[k * w..(k + 1) * w]);
+        b.state_done(sid);
     }
     ck.note_outdeg(fresh);
 }
@@ -1396,7 +1452,7 @@ impl RowMemo {
 
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real() }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real) }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -1471,7 +1527,7 @@ pub fn finish(ck: &mut Checker) {
         }
         par.engine = None;
         par.starting = None;
-        if ck.opts.record_graph {
+        if ck.opts.record_graph && ck.bits.is_none() {
             par.materialize(ck, 0);
             par.store = vec![];
             par.rows = RowMemo::default();
@@ -1602,7 +1658,9 @@ impl Par {
                 if found.len() > 0 {
                     ck.depth = ck.depth.max(lvl + 1);
                 }
-                self.materialize_upto(ck, sid);
+                if ck.bits.is_none() {
+                    self.materialize_upto(ck, sid);
+                }
                 ck.sync_stats();
                 let hit = crate::liveness::periodic(ck, events);
                 std::mem::swap(&mut ck.fps, &mut fps);
