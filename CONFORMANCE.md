@@ -63,11 +63,32 @@ from the Java implementation, and the community-module operators (21 of 21 runna
 - A liveness violation prints "Temporal properties were violated." as TLC 2.19 does; newer TLC
   names the violated properties.
 - TLC's warnings and the "Trace exploration spec path" line are not printed.
+- Error messages about a value. TLC has some three hundred, and breaks the value into lines of 80 columns
+  in nearly all of them. Here the messages of the standard modules' operators about an argument ("The
+  second argument of @@ should be a function, but instead it is:"), of `Assert` and of a function applied
+  outside its domain have TLC's words and its line breaks. Many others say the same thing in other words
+  and print the value on one line: comparing values of different kinds, a field that a record does not
+  have, a non-boolean condition, `Len` and `Append` of something that is not a sequence, an operator of
+  `Integers` on a non-integer (TLC: "Cannot cast ...").
 - Periodic liveness checking (TLC's default, `-lncheck default`): TLC checks the partial state graph 3 s
   after the search starts and then once a minute, by the clock; everystate when 65536 states have been
   expanded and then at every fourfold growth. When such a check finds a violation, the run stops with
   exit status 13 in both, at a different point, so the state counts and the counterexample differ (TLC's
   differ from run to run). With `-lncheck final` both check once, on the complete graph.
+- How a value is printed depends, in TLC, on how it was made and not only on what it is; everystate has
+  one form for equal values. Where they differ:
+  - TLC remembers that a function was defined over an interval. `DOMAIN [i \in 2..3 |-> i]` is printed
+    `2..3` by both, but after `EXCEPT`, or when the function comes from a variable of an earlier state,
+    TLC still prints its domain `2..3` and everystate `{2, 3}`. `(2..3) \cup {}` is `{2, 3}` in TLC and
+    `2..3` here.
+  - A function with strings for its domain is printed as a record, `[a |-> 1]`, when every string is an
+    identifier, and as `("5" :> 5)` otherwise, by both. TLC's record values are printed as records
+    whatever the names are, and what `JsonDeserialize`, `ndJsonDeserialize`, `CSVRead` and `IOEnv` make
+    is a record value: `[5 |-> 6, a b |-> 1]` for the JSON object `{"5": 6, "a b": 1}`, also after
+    `EXCEPT`; here `("5" :> 6 @@ "a b" :> 1)`. (`[5 |-> 5]` cannot be written in a module, and
+    `[n \in {"5"} |-> 5]` is `("5" :> 5)` in TLC too.)
+  - `SUBSET Nat`, `[1..2 -> Nat]` and the like are printed as written; in TLC printing `SUBSET Nat` is an
+    error ("Attempted to compute the number of elements in the overridden value Nat.").
 - `RandomElement` and the `Randomization` module use a different generator.
 - `TLCExt!Trace` in a state other than the one being expanded (under a prime, in a constraint): TLC
   builds it from a "current state" that an earlier evaluation of `Trace` can leave on an ancestor,
@@ -117,6 +138,14 @@ from the Java implementation, and the community-module operators (21 of 21 runna
     `[4,5]`, and `ToJsonArray([a |-> 1])` is an error where `ToJsonArray("a" :> 1)` is `{"a":1}`.
     everystate has one form for equal values and gives the second answer of each pair, and `{}` for the
     empty sequence.
+  - `CSV!CSVRead` of a line with fewer fields than there are column names: TLC makes a record with all
+    the names and the fields there are, which fails when it is sorted or the missing field is read
+    ("Index 2 out of bounds for length 2"). So printing it, comparing it with a record of as many fields
+    or keeping it in a variable fails in TLC, while `Len` of the result, the other lines and the fields
+    that are there can be used. everystate gives a record without the last columns: the fields that are
+    there read the same and a missing one is an error too, but the record as a whole is a value. A column
+    named twice is the same kind of record in TLC ("Field name a occurs multiple times in record." when
+    it is sorted); here the first one counts.
   - An operator argument whose body is a number or a string (`FoldSet(LAMBDA x, y : 7, 0, S)`) makes TLC's
     overrides fail ("Cannot cast tlc2.value.impl.IntValue to tlc2.value.impl.OpValue"); here it is an
     operator like any other.

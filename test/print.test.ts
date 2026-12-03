@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+// @ts-ignore: a plain module
+import { cases, noise } from './print/cases.mjs';
 
 const bin = path.resolve(import.meta.dirname, '../target/release/everystate');
 test('string-keyed functions print as TLC prints them', () => {
@@ -26,3 +28,19 @@ test('string-keyed functions print as TLC prints them', () => {
   // in a state too (TLC orders the keys by when it first saw each string, so the order is not compared)
   assert.match(out, /^x = \(.*"72" :> \[n \|-> 0\].*\)$/m);
 });
+
+// The whole output of small specifications, against Java TLC's (test/print/cases.mjs, expected.json).
+const expected = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'print/expected.json'), 'utf8'));
+for (const c of cases as any[]) {
+  test(`prints what TLC prints: ${c.name}`, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-print-'));
+    fs.writeFileSync(path.join(dir, 'T.tla'), c.tla);
+    fs.writeFileSync(path.join(dir, 'T.cfg'), c.cfg ?? 'INIT Init\nNEXT Next\n');
+    for (const [n, t] of Object.entries(c.also ?? {})) fs.writeFileSync(path.join(dir, n + '.tla'), t as string);
+    for (const [n, t] of Object.entries(c.files ?? {})) fs.writeFileSync(path.join(dir, n), t as string);
+    const r = spawnSync(bin, ['-workers', '1', ...(c.args ?? []), '-config', 'T.cfg', 'T.tla'], { cwd: dir, encoding: 'utf8' });
+    const text = c.out ? fs.readFileSync(path.join(dir, c.out), 'utf8') : r.stdout + r.stderr;
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.deepEqual([...text.split('\n').filter(l => !noise.test(l)), 'exit ' + r.status], expected[c.name]);
+  });
+}

@@ -164,11 +164,17 @@ pub struct Loader {
     pub builtins: HashMap<Name, Rc<ModuleInfo>>,
     pub resolve_source: SourceResolver,
     pub load_order: Vec<Name>,
+    /// the numerals TLC refuses, of the modules loaded, in that order (`ModuleNode.refused`)
+    pub refused: Vec<Rc<str>>,
     loading: HashSet<Name>,
     pub globals: OrdMap,
     extra_sources: HashMap<String, String>,
     /// name resolution: the identifiers bound and the labels met since the enclosing definition or label
     lab: (Vec<Name>, Vec<Name>),
+    /// Modules `parse_ahead` read and `load` has not asked for yet (None: no source was found).
+    ahead: HashMap<Name, Option<R<&'static ModuleNode>>>,
+    /// Of every module read so far: the modules it extends and those it instantiates, and its strings.
+    rel: HashMap<Name, (Vec<Name>, Vec<Name>, Vec<Rc<str>>)>,
 }
 
 fn sem_err<T>(msg: String, loc: Option<Loc>, module: Name) -> R<T> {
@@ -186,7 +192,7 @@ fn contains_ptr<T>(v: &[&'static T], x: &'static T) -> bool {
 
 impl Loader {
     pub fn new(resolve_source: SourceResolver, builtins: HashMap<Name, Rc<ModuleInfo>>) -> Loader {
-        Loader { hidden: vec![], modules: HashMap::new(), builtins, resolve_source, load_order: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default() }
+        Loader { hidden: vec![], modules: HashMap::new(), builtins, resolve_source, load_order: vec![], refused: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default(), ahead: HashMap::new(), rel: HashMap::new() }
     }
 
     fn scan_extra_modules(&mut self, src: &str) {
@@ -244,6 +250,90 @@ impl Loader {
         }
     }
 
+    /// Finds the source of a module and parses it (None: there is no source).
+    fn parse(&mut self, name: Name) -> Option<R<&'static ModuleNode>> {
+        let mut src = (self.resolve_source)(&name_str(name));
+        // A file may hold several top-level modules; the later ones are found by name when no file exists.
+        match &src {
+            None => src = self.extra_sources.get(&*name_str(name)).cloned(),
+            Some(s) => {
+                let s = s.clone();
+                self.scan_extra_modules(&s)
+            }
+        }
+        Some(parse_module(&src?, &name_str(name)).map(|m| &*leak(m)))
+    }
+
+    /// Reads every module the root module depends on, in the order SANY does (SpecObj.loadSpec), and
+    /// then interns their strings in the order of SANY's semantic analysis: the order of TLC's strings
+    /// follows from both (see "String order" in ARCHITECTURE.md). Nothing is reported here: `load`
+    /// takes the modules from `ahead` and reports what is wrong with them where it always did.
+    pub fn parse_ahead(&mut self, root: Name) {
+        if !self.read(root) {
+            return;
+        }
+        // TLC makes every root module extend this one
+        self.rel.get_mut(&root).unwrap().0.push(name(crate::tlcstrings::TRACE_MODULE));
+        // One module at a time: the first unread one named after EXTENDS, looking from the root down;
+        // when there is none, the first one named after INSTANCE.
+        while let Some(m) = self.unread(root, false, &mut HashSet::new()).or_else(|| self.unread(root, true, &mut HashSet::new())) {
+            // SANY stops at a module it cannot find or parse
+            if !self.read(m) {
+                return;
+            }
+        }
+        crate::tlcstrings::before_semantics();
+        self.intern_strings(root, &mut HashSet::new());
+    }
+    fn read(&mut self, m: Name) -> bool {
+        let mut rel = (vec![], vec![], vec![]);
+        let mut ok = true;
+        let std = if self.builtins.contains_key(&m) || &*name_str(m) == crate::tlcstrings::TRACE_MODULE { crate::tlcstrings::std_module(&name_str(m)) } else { None };
+        if let Some(std) = std {
+            // a module implemented in Rust: its tokens are those of TLC's module
+            for t in std.tokens {
+                str_id(t);
+            }
+            rel = (std.extends.iter().map(|x| name(x)).collect(), std.insts.iter().map(|x| name(x)).collect(), std.strings.iter().map(|x| Rc::from(*x)).collect());
+        } else if !self.builtins.contains_key(&m) {
+            let p = self.parse(m);
+            match &p {
+                Some(Ok(ast)) => rel = (ast.rel.0.clone(), ast.rel.1.clone(), ast.strings.clone()),
+                _ => ok = false,
+            }
+            self.ahead.insert(m, p);
+        }
+        self.rel.insert(m, rel);
+        ok
+    }
+    /// SANY's findNextUnresolvedExtention (`inst` false) and findNextUnresolvedInstantiation.
+    fn unread(&self, m: Name, inst: bool, seen: &mut HashSet<Name>) -> Option<Name> {
+        if !seen.insert(m) {
+            return None;
+        }
+        let (exts, insts, _) = self.rel.get(&m)?;
+        let own = if inst { insts } else { exts };
+        if let Some(x) = own.iter().find(|x| !self.rel.contains_key(x)) {
+            return Some(*x);
+        }
+        exts.iter().chain(insts.iter()).find_map(|x| self.unread(*x, inst, seen))
+    }
+    /// The order of SANY's semantic analysis (SpecObj.calculateDependencies): what a module extends,
+    /// what it instantiates, then the module.
+    fn intern_strings(&self, m: Name, seen: &mut HashSet<Name>) {
+        if !seen.insert(m) {
+            return;
+        }
+        if let Some((exts, insts, strs)) = self.rel.get(&m) {
+            for x in exts.iter().chain(insts.iter()) {
+                self.intern_strings(*x, seen);
+            }
+            for s in strs {
+                str_id(s);
+            }
+        }
+    }
+
     pub fn load(&mut self, name: Name, from: Option<Name>) -> R<Rc<ModuleInfo>> {
         if let Some(m) = self.modules.get(&name) {
             return Ok(m.clone());
@@ -256,24 +346,19 @@ impl Loader {
         if self.loading.contains(&name) {
             return sem_err(format!("Circular dependency among modules involving {}", name), None, name);
         }
-        let mut src = (self.resolve_source)(&name_str(name));
-        // A file may hold several top-level modules; the later ones are found by name when no file exists.
-        match &src {
-            None => src = self.extra_sources.get(&*name_str(name)).cloned(),
-            Some(s) => {
-                let s = s.clone();
-                self.scan_extra_modules(&s)
-            }
-        }
-        let src = match src {
-            Some(s) => s,
+        let parsed = match self.ahead.remove(&name) {
+            Some(p) => p,
+            None => self.parse(name),
+        };
+        let ast = match parsed {
+            Some(a) => a,
             None => {
                 let msg = format!("Cannot find source file for module {}{}.", name, from.map(|f| format!(" imported in module {}", f)).unwrap_or_default());
                 return Err(Box::new(Fail::Tla(TlaError { msg, loc: None, module: from.map(|f| name_str(f).to_string()), kind: "semantic" })));
             }
         };
         self.loading.insert(name);
-        let ast: &'static ModuleNode = leak(parse_module(&src, &name_str(name))?);
+        let ast = ast?;
         if ast.name != name {
             return sem_err(format!("File name '{}' does not match the name '{}' of the top level module it contains.", name, ast.name), None, name);
         }
@@ -281,6 +366,7 @@ impl Loader {
         self.loading.remove(&name);
         self.modules.insert(name, info.clone());
         self.load_order.push(name);
+        self.refused.extend(ast.refused.iter().cloned());
         Ok(info)
     }
 

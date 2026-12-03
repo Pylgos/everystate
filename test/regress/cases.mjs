@@ -23,6 +23,8 @@ Init == x \\in 0..1 /\\ y \\in 0..1
 Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y
         \\/ y < 3 /\\ y' = y + 1 /\\ x' = x`;
 const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
+// a process that logs where it started: strings, numbers and tuples in the state
+const LOG = "VARIABLES phase, n, log\nInit == phase = \"idle\" /\\ n = 0 /\\ log = <<>>\nStart == phase = \"idle\" /\\ n < 4 /\\ phase' = \"busy\" /\\ log' = <<phase, n>> /\\ UNCHANGED n\nStep == phase = \"busy\" /\\ phase' = (IF n = 3 THEN \"late\" ELSE \"idle\") /\\ n' = n + 1 /\\ UNCHANGED log\nReset == phase = \"late\" /\\ phase' = \"idle\" /\\ n' \\in 0..2 /\\ log' = <<>>\nNext == Start \\/ Step \\/ Reset";
 export const cases = [
   { name: 'issue18-cardinality-of-nested-filter', cfg: INV, tla: m('T', 'FiniteSets, Naturals', `Keys == {"p", "q"} \\X {"x", "y"}\nVARIABLE on\nInit == on = [k \\in Keys |-> FALSE]\nNext == \\E k \\in Keys : on' = [on EXCEPT ![k] = TRUE]\nOpen == {k \\in Keys : on[k]}\nInv == Cardinality({k \\in Open : k[1] = "p"}) <= 1`) },
   ...[['cross', '{k \\in {0} \\X {0} : b}'], ['tuple-pattern', '{<<x, y>> \\in {0} \\X {0} : b}'], ['subset', '{k \\in SUBSET {0} : b}'], ['fcnset', '{f \\in [{0} -> {0}] : b}'],
@@ -133,6 +135,39 @@ export const cases = [
   { name: 'issue49-function-over-a-filter-in-a-step', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, FiniteSets, FiniteSetsExt', "VARIABLES x, r\nOf(n) == [s \\in {t \\in kSubset(10, 1..30) : n + 1 \\in t} |-> Cardinality(s)]\nInit == x = 0 /\\ r = [f |-> 0]\nNext == /\\ x < 2\n        /\\ x' = x + Of(x)[1..10] - 9\n        /\\ r' = [f |-> [Of(x) EXCEPT ![1..10] = x][1..10] + [a |-> Of(x)].a[(1..9) \\cup {30}]]") },
   // issue 60: after a run without a violation, CounterExample is the empty graph and its trace is empty
   { name: 'issue60-counterexample-of-a-clean-run', cfg: 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, TLC, TLCExt', "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == CounterExample = [action |-> {}, state |-> {}] /\\ ToTrace(CounterExample) = <<>>") },
+  // recursive operators are compiled as functions, and a function handed to one is applied point by point:
+  // the values, the cells the step cache notes, and the errors are those of the tree-walker and of TLC
+  { name: 'recursive-operators', file: 'Recursive.tla' },
+  { name: 'recursive-operator-reads-in-the-step-cache', file: 'RecursiveCache.tla' },
+  // a recursive operator that takes the elements of a set one at a time runs as a loop: the values, the order
+  // of the elements and the errors are those of the recursion
+  { name: 'recursive-operators-over-a-set', file: 'SetFold.tla' },
+  ...Object.entries({
+    'outside-the-domain': 'Sum(f, 0..x) >= 0',
+    'not-a-set': 'x < 2 \\/ Count(IF x = 2 THEN <<1>> ELSE {}) = 0',
+    'overflow': 'Prod(1..x) > 0',
+    'element-of-another-kind': 'Alt(IF x = 2 THEN {"a"} ELSE {x}) < 5',
+    // the call on the left: the operator fails on the last element, which is the first it is applied to
+    'step-with-the-call-on-the-left': 'Len(Left(IF x = 2 THEN {1, 2} ELSE {<<x>>})) > 0',
+  }).map(([n, inv]) => ({ name: 'recursive-operator-over-a-set-error-' + n, cfg: INV, tla: m('T', 'Integers, Sequences', `VARIABLE x
+RECURSIVE Sum(_, _), Count(_), Prod(_), Alt(_), Left(_)
+Sum(g, S) == IF S = {} THEN 0 ELSE LET e == CHOOSE e \\in S : TRUE IN g[e] + Sum(g, S \\ {e})
+Count(S) == IF S = {} THEN 0 ELSE LET e == CHOOSE e \\in S : TRUE IN 1 + Count(S \\ {e})
+Prod(S) == IF S = {} THEN 1 ELSE LET e == CHOOSE e \\in S : TRUE IN (e * 100000) * Prod(S \\ {e})
+Alt(S) == IF S = {} THEN 0 ELSE LET e == CHOOSE e \\in S : TRUE IN e - Alt(S \\ {e})
+Left(S) == IF S = {} THEN <<>> ELSE LET e == CHOOSE e \\in S : TRUE IN Left(S \\ {e}) \\o e
+f[i \\in 0..2] == i + x
+Inv == ${inv}
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1`) })),
+  ...Object.entries({
+    'outside-the-domain': 'f[i \\in 0..2] == i + x\nRECURSIVE S(_, _)\nS(g, k) == IF k = 0 THEN g[0] ELSE g[k] + S(g, k - 1)\nInv == S(f, x) >= 0',
+    'wrong-number-of-arguments': 'f[i \\in 0..5, j \\in 0..1] == i + x\nAp(g, k) == g[k, 0]\nAp1(g, k) == g[k]\nInv == Ap(f, x) >= 0 /\\ (x < 2 \\/ Ap1(f, x) >= 0)',
+    'not-a-boolean': 'RECURSIVE B(_)\nB(k) == IF k = 0 THEN 7 ELSE B(k - 1)\nInv == x < 2 \\/ B(x)',
+  }).map(([n, defs]) => ({ name: 'recursive-operator-error-' + n, cfg: INV, tla: m('T', 'Naturals', `VARIABLE x\n${defs}\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1`) })),  // a function left unevaluated for `f[1]` is not the value of `f` anywhere else, and one that reads the next
+  // state is not kept from one next state to another
+  { name: 'function-parameter-applied-and-used-whole', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals', "VARIABLES x, y, z\nF[i \\in {1, 2}] == x + i\nRECURSIVE R(_, _)\nR(f, k) == IF k = 0 THEN (IF f[1] > 0 THEN f ELSE <<>>) ELSE R(f, k - 1)\nOp(f) == f[1] > 0 /\\ y' = f\nInit == x = 0 /\\ y = <<>> /\\ z = <<>>\nNext == Op(F) /\\ z' = R(F, 2) /\\ x' = (x + 1) % 3") },
+  { name: 'function-of-the-next-state-as-an-argument', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals', "VARIABLES x, y\nF[i \\in {1, 2}] == x' + i\nOp(a) == \\E v \\in {1, 2} : x' = v /\\ a > 2 /\\ y' = a\nInit == x = 0 /\\ y = 0\nNext == Op(F[1])") },
   // issue 43: an invariant found true is not evaluated again inside a later one that names it
   // (`Small == TypeOK /\ ...` after TypeOK). The result is that of evaluating both: the later one fails
   // where the earlier holds; the earlier one fails, in either order; named inside a quantifier, under a
@@ -161,6 +196,27 @@ export const cases = [
   ...[['truncated-input', 'FromCBOR(<<130, 1>>) = <<1>>'], ['unknown-model-value', 'FromCBOR(<<216, 39, 97, 113>>) = 1'], ['duplicate-set-element', 'FromCBOR(<<217, 1, 2, 130, 1, 24, 1>>) = {1}'],
     ['float', 'FromCBOR(<<249, 0, 0>>) = 0'], ['infinite-set', 'ToCBOR(Nat) = <<>>'], ['missing-file', 'CBORDeserialize("no-such-file.cbor") = 0']]
     .map(([n, e]) => ({ name: 'issue53-cbor-' + n, cfg: '', tla: m('T', 'Naturals, CBOR', 'ASSUME ' + e) })),
+  // an invariant on a new state that was computed from values, not taken from the step cache: its strings and
+  // tuples get their ids before the memo of the invariant's conjuncts is asked; an interval never has an id
+  ...Object.entries({
+    holds: [LOG, '~(phase = "late" /\\ log = <<"idle", 3>> /\\ n = 5)'],
+    violated: [LOG, '~(phase = "idle" /\\ log = <<"idle", 2>> /\\ n = 3)'],
+    interval: ["VARIABLES phase, n, s\nInit == phase = \"a\" /\\ n = 0 /\\ s = 0..0\nUp == n < 4 /\\ n' = n + 1 /\\ s' = 0..n' /\\ phase' = (IF phase = \"a\" THEN \"b\" ELSE \"a\")\nFlip == phase' = (IF phase = \"a\" THEN \"b\" ELSE \"a\") /\\ UNCHANGED <<n, s>>\nNext == Up \\/ Flip", '~(phase = "a" /\\ s = 0..3)'],
+  }).map(([n, [spec, inv]]) => ({ name: 'invariant-of-a-state-found-on-values-' + n, cfg: INV, tla: m('T', 'Naturals', `${spec}\nInv == phase \\in {"idle", "busy", "late", "a", "b"} /\\ ${inv} /\\ (phase = "late" => n = 4)`) })),
+  // a CONSTRAINT is compiled like an invariant: it prunes initial states and successors alike, a state outside
+  // it is counted as generated only, and one it cannot be evaluated in is an error with the tree-walker's words
+  ...Object.entries({
+    prunes: ['Len(q) <= 2 /\\ n # 1', 'Len(q) <= 3'],
+    'of-a-definition-with-a-quantifier': ['Bounded', '\\A i \\in DOMAIN q : q[i] <= n + 1'],
+    'cannot-be-evaluated': ['(6 \\div (3 - Len(q))) > 0', 'TRUE'],
+    'reads-the-level': ['TLCGet("level") < 4 /\\ Len(q) <= 2', 'Len(q) <= 3'],
+  }).map(([n, [con, inv]]) => ({ name: 'constraint-' + n, cfg: 'INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n',
+    tla: m('T', 'Integers, Sequences, TLC', `VARIABLES q, n\nBounded == Len(q) <= 2 /\\ \\A i \\in DOMAIN q : q[i] < 2\nInit == q = <<>> /\\ n \\in 0..2\nPut == \\E v \\in 0..2 : q' = Append(q, v) /\\ UNCHANGED n\nGet == q # <<>> /\\ q' = Tail(q) /\\ n' = Head(q)\nNext == Put \\/ Get\nCon == ${con}\nInv == ${inv}`) })),
+  // the order of strings: TLC has seen those that are tokens of a module it read (its standard modules too,
+  // and _TLCTrace always) before the others, and CHOOSE takes the first; the number of states says which
+  ...[['a-standard-module', 'Naturals, Sequences', '"zz", "seq", "val", "b", "a"'], ['no-module-named', 'Naturals', '"zz", "level", "out", "d", "e"'],
+    ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]
+    .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
   // issue 101: temporal properties checked without the states where the steps of the search decide the
   // fairness conditions, and on kept states where they do not (see the module): every way of writing the
   // fairness, with every kind of property, alone, under a VIEW and under a CONSTRAINT

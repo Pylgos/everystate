@@ -354,6 +354,71 @@
   "generated": 3,
   "distinct": 3
  },
+ "recursive-operators": {
+  "exit": 0,
+  "generated": 65,
+  "distinct": 34
+ },
+ "recursive-operator-reads-in-the-step-cache": {
+  "exit": 0,
+  "generated": 1019,
+  "distinct": 194
+ },
+ "recursive-operators-over-a-set": {
+  "exit": 0,
+  "generated": 261,
+  "distinct": 65
+ },
+ "recursive-operator-over-a-set-error-outside-the-domain": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "recursive-operator-over-a-set-error-not-a-set": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-over-a-set-error-overflow": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-over-a-set-error-element-of-another-kind": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-over-a-set-error-step-with-the-call-on-the-left": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-error-outside-the-domain": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "recursive-operator-error-wrong-number-of-arguments": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-error-not-a-boolean": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "function-parameter-applied-and-used-whole": {
+  "exit": 0,
+  "generated": 5,
+  "distinct": 4
+ },
+ "function-of-the-next-state-as-an-argument": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 2
+ },
  "issue43-invariant-in-invariant-later-fails": {
   "exit": 12,
   "generated": 23,
@@ -533,6 +598,61 @@
   "exit": 10,
   "generated": null,
   "distinct": null
+ },
+ "invariant-of-a-state-found-on-values-holds": {
+  "exit": 0,
+  "generated": 14,
+  "distinct": 11
+ },
+ "invariant-of-a-state-found-on-values-violated": {
+  "exit": 12,
+  "generated": 7,
+  "distinct": 7
+ },
+ "invariant-of-a-state-found-on-values-interval": {
+  "exit": 12,
+  "generated": 13,
+  "distinct": 9
+ },
+ "constraint-prunes": {
+  "exit": 0,
+  "generated": 105,
+  "distinct": 26
+ },
+ "constraint-of-a-definition-with-a-quantifier": {
+  "exit": 12,
+  "generated": 6,
+  "distinct": 5
+ },
+ "constraint-cannot-be-evaluated": {
+  "exit": 255,
+  "generated": 49,
+  "distinct": 39
+ },
+ "constraint-reads-the-level": {
+  "exit": 0,
+  "generated": 156,
+  "distinct": 39
+ },
+ "string-order-a-standard-module": {
+  "exit": 0,
+  "generated": 17,
+  "distinct": 16
+ },
+ "string-order-no-module-named": {
+  "exit": 0,
+  "generated": 8,
+  "distinct": 7
+ },
+ "string-order-its-own-tokens": {
+  "exit": 0,
+  "generated": 14,
+  "distinct": 13
+ },
+ "string-order-bags": {
+  "exit": 0,
+  "generated": 11,
+  "distinct": 10
  },
  "issue101-spec-live": {
   "exit": 13,

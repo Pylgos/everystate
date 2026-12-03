@@ -499,6 +499,7 @@ impl<'a, 'o> Sim<'a, 'o> {
         }
         out += "=================================================\n";
         let host = self.ev.host.borrow().clone();
+        host.make_parent(&file);
         host.write_file(&file, out.as_bytes())
     }
 }

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -37,7 +38,50 @@ struct GlobalStrs {
     map: HashMap<Arc<str>, u32>,
     items: Vec<Arc<str>>,
 }
+impl GlobalStrs {
+    fn add(&mut self, s: &str) -> u32 {
+        if let Some(&i) = self.map.get(s) {
+            return i;
+        }
+        let i = self.items.len() as u32;
+        let a: Arc<str> = Arc::from(s);
+        self.items.push(a.clone());
+        self.map.insert(a, i);
+        i
+    }
+}
 static GLOBAL_STRS: Mutex<Option<GlobalStrs>> = Mutex::new(None);
+
+/// TLC makes some names of its own (`tlcstrings::LATE`) after it has evaluated the constant definitions
+/// and before it evaluates anything else. Constant definitions are evaluated here when first used, so
+/// those names are interned just before the first string that is made outside one: 0 before the first
+/// model is built, 1 while they wait, 2 when they are in the table.
+static LATE: AtomicU8 = AtomicU8::new(0);
+thread_local! {
+    /// How many constant definitions this thread is evaluating, one inside the other.
+    static IN_CONST: Cell<u32> = const { Cell::new(0) };
+}
+pub fn arm_late() {
+    let _ = LATE.compare_exchange(0, 1, Relaxed, Relaxed);
+}
+/// Whether TLC's later names still wait: only then does it matter which strings a constant definition makes.
+#[inline]
+pub fn late_waits() -> bool {
+    LATE.load(Relaxed) == 1
+}
+/// Held while a constant definition is evaluated.
+pub struct InConst;
+impl InConst {
+    pub fn enter() -> InConst {
+        IN_CONST.with(|c| c.set(c.get() + 1));
+        InConst
+    }
+}
+impl Drop for InConst {
+    fn drop(&mut self) {
+        IN_CONST.with(|c| c.set(c.get() - 1));
+    }
+}
 
 /// Ids from here on are private to one worker thread: a string that worker made and the table does not have.
 const PROVISIONAL: u32 = 0x4000_0000;
@@ -68,11 +112,14 @@ impl StrCache {
                     return i;
                 }
                 None => {
-                    let i = g.items.len() as u32;
-                    let a: Arc<str> = Arc::from(s);
-                    g.items.push(a.clone());
-                    g.map.insert(a, i);
-                    i
+                    if LATE.load(Relaxed) == 1 && IN_CONST.with(|c| c.get()) == 0 {
+                        // TLC's own later names are older than this string (see `arm_late`)
+                        LATE.store(2, Relaxed);
+                        for t in crate::tlcstrings::LATE {
+                            g.add(t);
+                        }
+                    }
+                    g.add(s)
                 }
             }
         };

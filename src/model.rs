@@ -32,6 +32,9 @@ pub struct PostCond {
     pub module: String,
 }
 pub struct Model {
+    /// A numeral of the specification that TLC cannot handle: the model is not to be checked
+    /// (`build_model` fails with it; the command line says it where TLC does, after "Starting...").
+    pub refused: Option<TlaError>,
     pub root_name: String,
     pub root: Rc<ModuleInfo>,
     pub loader: Loader,
@@ -329,12 +332,59 @@ impl Builder {
 }
 
 pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host: crate::host::HostRef) -> R<Model> {
+    let mut m = build_model_unchecked(root_name, resolve, cfg, host)?;
+    match m.refused.take() {
+        Some(e) => Err(Box::new(Fail::Tla(e))),
+        None => Ok(m),
+    }
+}
+
+/// TLC's two errors for a numeral (SpecProcessor.processConstants): it has 32-bit integers and no
+/// reals, and says so for a numeral anywhere in the modules, used or not.
+fn refused_numeral(image: &str) -> TlaError {
+    let (kind, msg) = if image.contains('.') { ("real", "TLC can't handle real numbers.") } else { ("number", "TLC can't handle a number this big.") };
+    TlaError { msg: format!("{}\n{}", msg, image), loc: None, module: None, kind }
+}
+
+/// `build_model`, but a model with a numeral TLC refuses is returned, with `refused` set.
+pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Config, host: crate::host::HostRef) -> R<Model> {
     let mut loader = Loader::new(resolve, build_stdlib());
     loader.globals = global_defs();
-    let root = loader.load(name(root_name), None)?;
+    // the strings in TLC's order: its own, the modules' tokens, the modules' strings, its own again
+    crate::tlcstrings::before_parsing();
+    loader.parse_ahead(name(root_name));
+    let root = loader.load(name(root_name), None);
+    crate::tlcstrings::before_evaluation();
+    let root = root?;
     // native overrides for bundled modules
     apply_overrides(&loader);
     let ev = Evaluator::create();
+    // TLC stops at such a numeral before it looks at what the configuration names
+    if let Some(i) = loader.refused.first() {
+        let refused = Some(refused_numeral(i));
+        return Ok(Model {
+            refused,
+            root_name: root_name.to_string(),
+            root,
+            loader,
+            ev,
+            vars: vec![],
+            inits: vec![],
+            actions: vec![],
+            invariants: vec![],
+            implied_inits: vec![],
+            implied_actions: vec![],
+            constraints: vec![],
+            action_constraints: vec![],
+            fairness: vec![],
+            live_props: vec![],
+            symmetry: None,
+            view: None,
+            alias: None,
+            postconditions: vec![],
+            check_deadlock: true,
+        });
+    }
     *ev.host.borrow_mut() = host;
     let vars = tlc_variable_order(&root);
     for (i, v) in vars.iter().enumerate() {
@@ -690,6 +740,7 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     }
 
     Ok(Model {
+        refused: None,
         root_name: root_name.to_string(),
         root,
         loader,

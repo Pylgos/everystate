@@ -42,7 +42,7 @@ if (conformMode) {
     code = codes[result.status] ?? 255;
   } catch (e) {
     result = { status: 'setup-error', kind: e.kind, message: e.message };
-    code = e.kind === 'config' ? 151 : 150;
+    code = setupCode(e.kind);
   }
   console.log(JSON.stringify(result));
   process.exit(code);
@@ -55,5 +55,10 @@ try {
   process.exitCode = codes[result.status] ?? 255;
 } catch (e) {
   console.log(JSON.stringify({ status: 'setup-error', kind: e.kind, message: e.message }));
-  process.exit(e.kind === 'config' ? 151 : 150); // as the native binary: 151 for the configuration, 150 for the spec
+  process.exit(setupCode(e.kind));
+}
+// As the native binary: 151 for the configuration (and for a decimal in a module), 255 for a number TLC
+// cannot hold, 150 for anything else in the spec.
+function setupCode(kind) {
+  return kind === 'config' || kind === 'real' ? 151 : kind === 'number' ? 255 : 150;
 }

@@ -775,7 +775,8 @@ pub struct Checker<'a> {
     /// the symmetry permutations as dense tables indexed by string id
     perms: Vec<Vec<u32>>,
     /// memo of `permute` for compound values: (value hash, permutation index) -> (value, its image)
-    perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>)>>,
+    /// (the key is a hash already: the table mixes it, and does not hash it again as a byte string)
+    perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>), crate::codec::FxBuild>>,
     pub(crate) outdeg: Vec<u64>,
     pub(crate) cur_level: u32,
     /// Also the placeholder in `states` for a state that the parallel search holds in serialized form
@@ -1637,8 +1638,8 @@ impl<'a> Checker<'a> {
         let mut id: i64 = -1;
         let step: R<()> = (|| {
             let mut in_model = true;
-            for c in &m.constraints {
-                if !self.eval_pred(c, &s, None)? {
+            for c in 0..m.constraints.len() {
+                if !self.eval_constraint(c, &s)? {
                     in_model = false;
                     break;
                 }
@@ -1992,6 +1993,14 @@ impl<'a> Checker<'a> {
     pub(crate) fn invariant_needed(&self, i: usize) -> bool {
         self.inv_need.borrow().get(i).copied().unwrap_or(true)
     }
+    /// After `invariants_known` about a row whose values were interned for it (`Rows::interned`), `row`
+    /// being the row before that: an invariant is known that reads a variable `row` holds as a value,
+    /// so interning saved its evaluation.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn interning_paid(&self, row: &[crate::hashcons::Id]) -> bool {
+        let need = self.inv_need.borrow();
+        self.inv_memo.borrow().iter().zip(need.iter()).any(|(parts, &need)| !need && parts.iter().flatten().any(|m| m.reads_value(row)))
+    }
     /// After `invariants_known`: invariant `i` was evaluated in that state, and holds.
     pub(crate) fn invariant_holds(&self, i: usize, row: &[crate::hashcons::Id]) {
         if let Some(parts) = self.inv_memo.borrow_mut().get_mut(i) {
@@ -2027,17 +2036,31 @@ impl<'a> Checker<'a> {
     /// succeeds, else the tree-walker.
     fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {
         if let Some(plans) = &self.plans {
-            let ev = self.ev;
-            ev.set_state(s, None);
-            ev.init_mode.set(false);
-            ev.prime_depth.set(0);
-            ev.call_depth.set(0);
-            ev.n_assigned.set(0);
-            if let Some(b) = plans.run_invariant(ev, i, s, self.nvars) {
+            self.before_plan(s);
+            if let Some(b) = plans.run_invariant(self.ev, i, s, self.nvars) {
                 return Ok(b);
             }
         }
         self.eval_pred(&self.model.invariants[i], s, None)
+    }
+    /// The same for a state constraint.
+    pub(crate) fn eval_constraint(&self, i: usize, s: &StateRef) -> R<bool> {
+        if let Some(plans) = &self.plans {
+            self.before_plan(s);
+            if let Some(b) = plans.run_constraint(self.ev, i, s, self.nvars) {
+                return Ok(b);
+            }
+        }
+        self.eval_pred(&self.model.constraints[i], s, None)
+    }
+    /// The evaluator as `eval_pred` leaves it for a predicate on the state `s`.
+    fn before_plan(&self, s: &StateRef) {
+        let ev = self.ev;
+        ev.set_state(s, None);
+        ev.init_mode.set(false);
+        ev.prime_depth.set(0);
+        ev.call_depth.set(0);
+        ev.n_assigned.set(0);
     }
 
     /// Puts back the states of `trace` that were released (`lean`), in order: an initial state is the
@@ -2219,6 +2242,8 @@ impl<'a> Checker<'a> {
         let idrows = std::cell::RefCell::new(crate::stepcache::Rows::default());
         // the row of a successor noted as a recipe (`compile::cached_rows`), when it is a new state
         let mut recipe_row: Vec<crate::hashcons::Id> = vec![];
+        // the row of a new state that was found on values, as ids (`Rows::interned`)
+        let mut key_row: Vec<crate::hashcons::Id> = vec![];
         let mut idbuf = StateData::blank(nv);
         // id mode: the state being expanded has its values
         let s_full = Cell::new(false);
@@ -2363,6 +2388,7 @@ impl<'a> Checker<'a> {
                 next += 1;
                 let ai = succ_act[i] as usize;
                 let mut known_fp: Option<u64> = None;
+                let mut keyed = false;
                 let t = if idmode {
                     let seen = row_fps[i].is_some_and(|fp| self.fps.contains(fp));
                     if seen && !props {
@@ -2403,14 +2429,17 @@ impl<'a> Checker<'a> {
                         }
                         continue;
                     }
+                    // (the invariants are asked about by ids; the values are those the state is kept with)
+                    keyed = !m.invariants.is_empty() && r.interned(i, nv, &mut key_row);
+                    let ids = if keyed { &key_row } else { row };
                     // (with debug assertions an invariant known to hold is evaluated all the same)
-                    let quiet = m.invariants.is_empty() || self.invariants_known(&cur_ids, row) && !cfg!(debug_assertions);
+                    let quiet = m.invariants.is_empty() || self.invariants_known(&cur_ids, ids) && !cfg!(debug_assertions);
                     match row_fps[i] {
                         Some(fp) if quiet => {
                             // a new state that nothing looks at, or whose invariants are known to hold
                             // (`invariants_known`): no values are built for it
                             self.fps.put(fp, self.set_id());
-                            self.store.push_row(row, &r);
+                            self.store.push_row(ids, &r);
                             self.states.push(self.empty.clone());
                             self.parent.push(sid as u32);
                             self.note_state(lvl + 1, fp);
@@ -2471,8 +2500,8 @@ impl<'a> Checker<'a> {
                 let mut id: i64 = -1;
                 let step: R<()> = (|| {
                     self.set_level(lvl + 1);
-                    for c in &m.constraints {
-                        if !self.eval_pred(c, &t, None)? {
+                    for c in 0..m.constraints.len() {
+                        if !self.eval_constraint(c, &t)? {
                             in_model = false;
                             break;
                         }
@@ -2498,7 +2527,7 @@ impl<'a> Checker<'a> {
                                 id = nid as i64;
                                 if idmode {
                                     let r = idrows.borrow();
-                                    let row = r.row(i, nv).unwrap_or(&recipe_row);
+                                    let row = if keyed { &key_row } else { r.row(i, nv).unwrap_or(&recipe_row) };
                                     self.store.push_row(row, &r);
                                     self.states.push(self.empty.clone());
                                 } else if let Some(st) = &mut self.ext {
@@ -2559,7 +2588,7 @@ impl<'a> Checker<'a> {
                 if unseen {
                     // (the search on ids: an invariant known to hold in this state is not evaluated)
                     let rows = idrows.borrow();
-                    let ids = if idmode { Some(rows.row(i, nv).unwrap_or(&recipe_row)) } else { None };
+                    let ids = if idmode { Some(if keyed { &key_row } else { rows.row(i, nv).unwrap_or(&recipe_row) }) } else { None };
                     if let Some((ii, res)) = self.broken_invariant(&t, ids) {
                         let inv = &m.invariants[ii];
                         match res {

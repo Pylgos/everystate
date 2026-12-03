@@ -116,6 +116,8 @@ struct Parser {
     last: Tok,
     module: String,
     stop: Tok,
+    /// the numerals of the unit being parsed that TLC refuses (`ModuleNode.refused`)
+    refused: Vec<Rc<str>>,
 }
 
 fn is_op(t: &Tok, v: &str) -> bool {
@@ -135,6 +137,7 @@ impl Parser {
             last,
             module: module.to_string(),
             stop: Tok { t: T::Eof, v: Rc::from("<end of junction item>"), line: 0, col: 0, ec: 0, n: 0, stop: true },
+            refused: vec![],
         }
     }
     fn raw(&self) -> &Tok {
@@ -238,6 +241,7 @@ impl Parser {
             }
         }
         let mut units = vec![];
+        let mut refused: [Vec<Rc<str>>; 4] = Default::default();
         loop {
             let t = self.raw().clone();
             if t.t == T::End {
@@ -251,6 +255,7 @@ impl Parser {
                 if is_kw(self.peek_at(1), "MODULE") {
                     let inner = self.parse_module()?;
                     self.module = name.to_string();
+                    refused[1].extend(inner.refused.iter().cloned());
                     units.push(Unit::Module(inner));
                 } else {
                     self.next()?;
@@ -258,10 +263,16 @@ impl Parser {
                 continue;
             }
             if let Some(u) = self.parse_unit()? {
+                let at = match u {
+                    Unit::Assume { .. } => 2,
+                    Unit::Theorem { .. } => 3,
+                    _ => 0,
+                };
+                refused[at].append(&mut self.refused);
                 units.push(u);
             }
         }
-        Ok(ModuleNode { name: crate::intern::name(&name), extends: ext, units, strings: vec![] })
+        Ok(ModuleNode { name: crate::intern::name(&name), extends: ext, units, strings: vec![], rel: Default::default(), refused: refused.concat() })
     }
 
     fn parse_unit(&mut self) -> R<Option<Unit>> {
@@ -335,6 +346,8 @@ impl Parser {
                 "USE" | "HIDE" => {
                     self.next()?;
                     self.parse_use_body()?;
+                    // (TLC does not look at the numerals of what is only there for a proof)
+                    self.refused.clear();
                     return Ok(None);
                 }
                 _ => {}
@@ -346,9 +359,18 @@ impl Parser {
                     nm = Some(name(&self.next()?.v));
                     self.next()?;
                 }
-                let e = if self.iskw("ASSUME") { self.parse_assume_prove()? } else { self.parse_expr()? };
+                let e = if self.iskw("ASSUME") {
+                    let e = self.parse_assume_prove()?;
+                    self.refused.clear();
+                    e
+                } else {
+                    self.parse_expr()?
+                };
                 let loc = [t.line, t.col, self.last.line, self.last.ec];
+                // nor at those of an ASSUME ... PROVE or of a proof
+                let n = self.refused.len();
                 self.parse_proof_opt()?;
+                self.refused.truncate(n);
                 return Ok(Some(Unit::Theorem { name: nm, e, loc }));
             }
         }
@@ -1008,6 +1030,9 @@ impl Parser {
         match t.t {
             T::Num => {
                 self.next()?;
+                if t.n > i32::MAX as i64 || t.v.contains('.') {
+                    self.refused.push(t.v.clone());
+                }
                 return Ok(self.mk_t(&t, E::Num(t.n)));
             }
             T::Str => {
@@ -1465,11 +1490,39 @@ impl Parser {
     }
 }
 
+/// The modules a text names after EXTENDS and after INSTANCE, each list in the order of the text and
+/// without the modules the text itself defines: what SANY takes the order of parsing from.
+pub fn relatives(toks: &[Tok]) -> (Vec<Name>, Vec<Name>) {
+    let kw = |t: &Tok, w: &str| t.t == T::Kw && &*t.v == w;
+    let own: Vec<&str> = toks.windows(2).filter(|w| kw(&w[0], "MODULE") && w[1].t == T::Id).map(|w| &*w[1].v).collect();
+    let (mut ext, mut inst) = (vec![], vec![]);
+    let mut i = 0;
+    while i < toks.len() {
+        let list = if kw(&toks[i], "EXTENDS") { &mut ext } else if kw(&toks[i], "INSTANCE") { &mut inst } else { i += 1; continue };
+        let many = kw(&toks[i], "EXTENDS");
+        i += 1;
+        while i < toks.len() && toks[i].t == T::Id {
+            let n = name(&toks[i].v);
+            if !own.contains(&&*toks[i].v) && !list.contains(&n) {
+                list.push(n);
+            }
+            i += 1;
+            if !(many && i < toks.len() && toks[i].t == T::Op && &*toks[i].v == ",") {
+                break;
+            }
+            i += 1;
+        }
+    }
+    (ext, inst)
+}
+
 pub fn parse_module(src: &str, name_hint: &str) -> R<ModuleNode> {
     let toks = lex(src, name_hint, true)?;
     let strings: Vec<Rc<str>> = toks.iter().filter(|t| t.t == T::Str).map(|t| t.v.clone()).collect();
+    let rel = relatives(&toks);
     let mut p = Parser::new(toks, name_hint);
     let mut m = p.parse_module()?;
     m.strings = strings;
+    m.rel = rel;
     Ok(m)
 }

@@ -30,6 +30,7 @@ pub mod stdlib;
 pub mod stepcache;
 mod stepmemo;
 pub mod store;
+pub mod tlcstrings;
 pub mod tshash;
 pub mod value;
 #[cfg(target_arch = "wasm32")]

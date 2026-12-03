@@ -975,6 +975,19 @@ impl Rows {
         }
         self.meta.added(0);
     }
+    /// The row of successor `i` with the values that `push_values` kept as they were interned, where
+    /// they can be: for a new state, whose values are interned anyway when its row is kept, and about
+    /// which a memo can only be asked by ids (`stepmemo`). False, and `out` is not the row, when the
+    /// successor has no such value.
+    pub fn interned(&self, i: usize, nv: usize, out: &mut Vec<Id>) -> bool {
+        let Some(row) = self.row(i, nv) else { return false };
+        if row.iter().all(|&x| x < NOT_INTERNED) {
+            return false;
+        }
+        out.clear();
+        out.extend(row.iter().map(|&x| if x < NOT_INTERNED { x } else { hc::id(&self.opaque[(x - NOT_INTERNED) as usize]).unwrap_or(x) }));
+        true
+    }
     /// The value of a row's entry.
     pub fn value(&self, x: Id) -> Value {
         if x >= NOT_INTERNED {

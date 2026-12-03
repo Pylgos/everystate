@@ -427,6 +427,45 @@ test('a name used before the module has it is an unknown operator, as in SANY', 
   fs.rmSync(dir, { recursive: true });
 });
 
+// Recursive operators are compiled as functions. The depth of the recursion is counted as the tree-walker
+// counts it, so that a definition that does not terminate is reported the same way under every setting
+// (TLC ends with a StackOverflowError of the Java machine), and one near the limit gets the same answer.
+test('recursive operators: the depth limit and what the step cache keeps', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-recursive-'));
+  const D = 'RECURSIVE D(_)\nD(k) == IF k = 0 THEN 0 ELSE 1 + D(k - 1)\n';
+  const specs: Record<string, string> = {
+    Loop: 'RECURSIVE Loop(_)\nLoop(k) == Loop(k + 1)\nInv == x < 2 \\/ Loop(x) = 0',
+    Deep: D + 'Inv == D(5950 + x) = 5950 + x',
+    Limit: D + 'Inv == D(5997 + x) = 5997 + x',
+    LimitInside: D + 'Id(v) == v\nInv == Id(Id(D(5995 + x))) = 5995 + x',
+  };
+  const SETTINGS = [[[], {}], [[], { EVERYSTATE_EVAL: 'tree' }], [[], { EVERYSTATE_STEP_CACHE: 'off' }], [['-workers', '2'], { EVERYSTATE_PAR_MIN: '1' }]] as [string[], Record<string, string>][];
+  const run = (name: string, args: string[] = [], env: Record<string, string> = {}) => spawnSync(bin, [...args, name + '.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));
+  for (const [name, defs] of Object.entries(specs)) {
+    fs.writeFileSync(path.join(dir, name + '.tla'), `---- MODULE ${name} ----\nEXTENDS Naturals\nVARIABLE x\n${defs}\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\n====\n`);
+    fs.writeFileSync(path.join(dir, name + '.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n');
+    const tree = run(name, [], { EVERYSTATE_EVAL: 'tree' });
+    for (const [args, env] of SETTINGS) {
+      const r = run(name, args, env), label = `${name} ${args.join(' ')} ${JSON.stringify(env)}`;
+      assert.equal(r.status, tree.status, label);
+      assert.equal(report(r.stdout), report(tree.stdout), label);
+    }
+    if (name === 'Deep') assert.equal(tree.status, 0, tree.stdout);
+    if (name === 'Loop') {
+      assert.equal(tree.status, 76);
+      assert.match(tree.stdout, /Evaluation of Loop exceeded the maximum recursion depth; the definition is probably non-terminating\./);
+    }
+  }
+  // the recursion is evaluated by compiled code, and its reads are recorded: steps are kept and found again
+  for (const f of ['RecursiveCache.tla', 'RecursiveCache.cfg']) fs.copyFileSync(path.resolve(here, 'regress', f), path.join(dir, f));
+  const stats = run('RecursiveCache', [], { EVERYSTATE_EVAL_STATS: '1' }).stderr;
+  assert.match(stats, /[1-9]\d* hits [^\n]* [1-9]\d* stored[^\n]* 0 evaluations not cacheable/);
+  assert.match(stats, /evaluations: \d+ compiled, 0 by the tree-walker \(not compiled\), 0 redone/);
+  fs.rmSync(dir, { recursive: true });
+});
+
 // Issue 43: the compiled form of an invariant does not evaluate again an invariant listed before it
 // (`Inv == TypeOK /\ ...` after TypeOK), in a step or in an initial state. What is reported is what the
 // tree-walker reports, which evaluates everything: the invariant TLC names, the same trace, and an error
@@ -682,12 +721,13 @@ test('RandomElement of a walked set of subsets is the element at the position dr
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-random-'));
   fs.writeFileSync(path.join(dir, 'Draw.cfg'), '');
   const drawn = (set: string) => {
-    fs.writeFileSync(path.join(dir, 'Draw.tla'), `---- MODULE Draw ----\nEXTENDS Naturals, FiniteSetsExt, TLC\nS == ${set}\nASSUME PrintT(<<RandomElement(S), RandomElement(S), RandomElement(S), RandomElement(1..1000)>>)\n====\n`);
+    fs.writeFileSync(path.join(dir, 'Draw.tla'), `---- MODULE Draw ----\nEXTENDS Naturals, FiniteSetsExt, TLC\nS == ${set}\nASSUME PrintT(ToString(<<RandomElement(S), RandomElement(S), RandomElement(S), RandomElement(1..1000)>>))\n====\n`);
     const r = spawnSync(bin, ['Draw.tla'], { cwd: dir, encoding: 'utf8' });
     assert.equal(r.status, 0, set + '\n' + r.stdout);
-    return /^<<.*>>$/m.exec(r.stdout)![0];
+    // (as a string: PrintT breaks a longer value into lines, as TLC does)
+    return /^"<<.*>>"$/m.exec(r.stdout)![0];
   };
-  assert.equal(drawn('SUBSET (1..21)'), '<<{1, 5, 7, 12, 13, 15, 19}, {8, 9, 11, 12, 14, 15, 19, 20, 21}, {4, 5, 7, 10, 11, 12, 14, 15, 17, 19, 20}, 490>>');
+  assert.equal(drawn('SUBSET (1..21)'), '"<<{1, 5, 7, 12, 13, 15, 19}, {8, 9, 11, 12, 14, 15, 19, 20, 21}, {4, 5, 7, 10, 11, 12, 14, 15, 17, 19, 20}, 490>>"');
   assert.equal(drawn('kSubset(9, 1..22)'), drawn('{s \\in kSubset(9, 1..22) : TRUE}'));
   fs.rmSync(dir, { recursive: true });
 });
