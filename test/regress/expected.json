@@ -288,5 +288,85 @@
   "exit": 0,
   "generated": 3,
   "distinct": 3
+ },
+ "issue43-invariant-in-invariant-later-fails": {
+  "exit": 12,
+  "generated": 23,
+  "distinct": 14
+ },
+ "issue43-invariant-in-invariant-includer-first": {
+  "exit": 12,
+  "generated": 23,
+  "distinct": 14
+ },
+ "issue43-invariant-in-invariant-earlier-fails": {
+  "exit": 12,
+  "generated": 14,
+  "distinct": 9
+ },
+ "issue43-invariant-in-invariant-earlier-fails-inside": {
+  "exit": 12,
+  "generated": 14,
+  "distinct": 9
+ },
+ "issue43-invariant-in-invariant-in-a-quantifier": {
+  "exit": 12,
+  "generated": 17,
+  "distinct": 11
+ },
+ "issue43-invariant-in-invariant-listed-twice": {
+  "exit": 12,
+  "generated": 23,
+  "distinct": 14
+ },
+ "issue43-invariant-in-invariant-negated": {
+  "exit": 12,
+  "generated": 8,
+  "distinct": 5
+ },
+ "issue43-invariant-in-invariant-holds": {
+  "exit": 0,
+  "generated": 28,
+  "distinct": 16
+ },
+ "issue43-invariant-in-invariant-in-the-next-state": {
+  "exit": 12,
+  "generated": 15,
+  "distinct": 10
+ },
+ "issue43-invariant-in-invariant-initial-state-fails": {
+  "exit": 12,
+  "generated": null,
+  "distinct": null
+ },
+ "issue43-invariant-in-invariant-initial-state-holds": {
+  "exit": 0,
+  "generated": 200,
+  "distinct": 100
+ },
+ "issue43-invariant-in-invariant-known-to-hold-holds": {
+  "exit": 0,
+  "generated": 345,
+  "distinct": 144
+ },
+ "issue43-invariant-in-invariant-known-to-hold-fails": {
+  "exit": 12,
+  "generated": 173,
+  "distinct": 80
+ },
+ "issue43-invariant-of-an-instance-is-another-invariant": {
+  "exit": 12,
+  "generated": 4,
+  "distinct": 4
+ },
+ "issue41-field-at-different-places-holds": {
+  "exit": 0,
+  "generated": 17,
+  "distinct": 4
+ },
+ "issue41-field-at-different-places-fails": {
+  "exit": 12,
+  "generated": 4,
+  "distinct": 3
  }
 }

@@ -657,10 +657,8 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 out.ent.push(Ent { fp, act: acts[i], kind: CAND, len: (out.bytes.len() - mark) as u32 });
                 if !m.invariants.is_empty() {
                     let t = StateData::new(row.to_vec());
-                    for ii in 0..m.invariants.len() {
-                        if !matches!(ck.eval_invariant(ii, &t), Ok(true)) {
-                            return Some(Event::Check);
-                        }
+                    if ck.broken_invariant(&t, None).is_some() {
+                        return Some(Event::Check);
                     }
                 }
             }
@@ -728,12 +726,8 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 out.ent.push(Ent { fp: word, act, kind, len: (out.bytes.len() - mark) as u32 });
             }
         }
-        if unseen {
-            for ii in 0..m.invariants.len() {
-                if !matches!(ck.eval_invariant(ii, t), Ok(true)) {
-                    return Some(Event::Check);
-                }
-            }
+        if unseen && ck.broken_invariant(t, None).is_some() {
+            return Some(Event::Check);
         }
         level.set(lvl as i64);
         for p in &m.implied_actions {
@@ -902,19 +896,8 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         // are: `Checker::invariants_known`; with debug assertions they are evaluated all the same)
         if !m.invariants.is_empty() && (!ck.invariants_known(cur, row) || cfg!(debug_assertions)) {
             let t = StateData::new(row.iter().map(|&x| rows.value(x)).collect());
-            for ii in 0..m.invariants.len() {
-                let known = !ck.invariant_needed(ii);
-                if known && !cfg!(debug_assertions) {
-                    continue;
-                }
-                let holds = matches!(ck.eval_invariant(ii, &t), Ok(true));
-                assert!(!known || holds, "invariant {}: a state known to satisfy it does not", m.invariants[ii].name);
-                if !holds {
-                    return Some(Event::Check);
-                }
-                if !known {
-                    ck.invariant_holds(ii, row);
-                }
+            if ck.broken_invariant(&t, Some(row)).is_some() {
+                return Some(Event::Check);
             }
         }
     }
@@ -953,7 +936,10 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
         }
     }
     if unseen {
-        for p in m.invariants.iter().chain(m.implied_inits.iter()) {
+        if ck.broken_invariant(s, None).is_some() {
+            return Some(Event::Check);
+        }
+        for p in &m.implied_inits {
             if !matches!(ck.eval_pred(p, s, None), Ok(true)) {
                 return Some(Event::Check);
             }

@@ -634,6 +634,8 @@ struct Comp {
     /// the one a structural node of `act_inner1` leaves for `act_inner0` to pass on
     skel: Option<Skel>,
     skel_out: Option<Skel>,
+    /// in an invariant: the definitions that are invariants checked before it, which hold when it runs
+    held: Vec<usize>,
 }
 pub struct UnitStat {
     loc: Loc4,
@@ -902,7 +904,7 @@ fn var_of(n: N) -> Option<usize> {
 
 impl Comp {
     fn new(cache: bool, plan_id: u32) -> Comp {
-        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None }
+        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None, held: vec![] }
     }
     /// The compiled bounds of a quantifier and the scope of its body. None when a bound has no set.
     fn bounds(&mut self, bounds: &'static [Bound], sc: &Rc<Sc>) -> Option<(Bnds, Rc<Sc>)> {
@@ -1588,11 +1590,23 @@ impl Comp {
             E::Dot { e, field } => {
                 let e = self.expr(e, sc);
                 let field = *field;
+                // where the field was in the record read here last: mostly the same place again, and
+                // looking there first saves the scan of the names, which costs when a record has many
+                let at = Cell::new(0usize);
                 Box::new(move |cx| match e(cx)? {
-                    Value::Record(rec) => match rec.get(field) {
-                        Some(v) => Ok(v.clone()),
-                        None => bail(),
-                    },
+                    Value::Record(rec) => {
+                        let i = at.get();
+                        if rec.names.get(i) == Some(&field) {
+                            return Ok(rec.vals[i].clone());
+                        }
+                        match rec.names.iter().position(|n| *n == field) {
+                            Some(i) => {
+                                at.set(i);
+                                Ok(rec.vals[i].clone())
+                            }
+                            None => bail(),
+                        }
+                    }
                     _ => bail(),
                 })
             }
@@ -1602,6 +1616,10 @@ impl Comp {
 
     fn def_app(&mut self, n: N, d: &'static Def, args: &'static [Node], sc: &Rc<Sc>) -> CE {
         let d = d.over.get().unwrap_or(d);
+        if args.is_empty() && self.held.contains(&(d as *const Def as usize)) {
+            // an invariant that was found true in this state before this one is evaluated
+            return Box::new(|_| Ok(Value::Bool(true)));
+        }
         if let Some(bi) = d.builtin.get() {
             return self.builtin(n, d, bi, args, sc);
         }
@@ -3067,6 +3085,21 @@ fn cache_budget() -> usize {
     (mb.max(0.001) * 1024.0 * 1024.0) as usize
 }
 
+/// The definition without parameters that the predicate is the name of, when it is nothing more and
+/// stands in no context (under the substitution of an instance the same definition means something else).
+fn named_def(p: &crate::model::Pred) -> Option<usize> {
+    match &p.e.e {
+        E::App { args, r, .. } if args.is_empty() && p.ctx.is_none() => match r.get() {
+            Res::Def(d) => {
+                let d = d.over.get().unwrap_or(d);
+                d.params.is_empty().then_some(d as *const Def as usize)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The compiled evaluator is the default; EVERYSTATE_EVAL=tree selects the tree-walker alone.
 pub fn enabled() -> bool {
     !matches!(std::env::var("EVERYSTATE_EVAL").as_deref(), Ok("tree")) || cache_enabled()
@@ -3113,9 +3146,16 @@ pub fn compile(model: &crate::model::Model, cache: bool) -> Plans {
     let with_cache = cache_on;
     cache_on = false; // (invariants are not cached)
     let mut invariants = vec![];
+    // An invariant is evaluated in a state only when those before it hold there
+    // (`Checker::broken_invariant`). So where a later one refers to an earlier one, as
+    // `Inv == TypeOK /\ ...` does after TypeOK, its plan takes that one for true instead of evaluating
+    // it again. (A plan has no operator with an effect, and the tree-walker evaluates everything.)
+    let mut held = vec![];
     for p in &model.invariants {
         let mut seen = HashSet::new();
         let mut c = Comp::new(cache_on, plan_id);
+        c.held = held.clone();
+        held.extend(named_def(p));
         plan_id += 1;
         let root = if impure(p.e, &mut seen) || level_of(p.e) > 1 { None } else { root_scope(&p.ctx, &mut c, &mut seen) };
         let (root, clear) = match root {
