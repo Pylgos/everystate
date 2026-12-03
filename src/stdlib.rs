@@ -762,7 +762,24 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(Value::Tuple(TupleV::rc(s)))
     });
     m.op("RandomElement", 1, |ev, a| {
-        let s = set(&a[0], "RandomElement", 0)?.elems()?;
+        let x = set(&a[0], "RandomElement", 0)?;
+        // TLC builds the set, and refuses one whose elements it cannot count in 31 bits
+        let refused = |what: String| fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.TLC.RandomElement(tlc2.value.impl.Value),\nbut it produced the following error:\n{}", what));
+        match &x.k {
+            SetK::Subset(b) if b.enumerable() && b.size()? > 30 => return refused(format!("Overflow when computing the number of elements in:\n{}", fmt_set(x))),
+            SetK::KSubset(k, b) if *k > 0 && b.enumerable() && x.size()? > i32::MAX as i64 => return refused(format!("k={} and n={}", k, b.size()?)),
+            _ => {}
+        }
+        // Of a set of subsets that is walked, the element at the position drawn is made directly: the
+        // same draw, and the same element, as from the set built.
+        if let Some((b, k)) = x.walked()? {
+            let n = x.size()? as u64;
+            if n == 0 {
+                return fail("Attempted to apply RandomElement to the empty set.".into());
+            }
+            return Ok(SetV::walked_at(b, k, ((ev.random() * n as f64) as u64).min(n - 1)));
+        }
+        let s = x.elems()?;
         if s.is_empty() {
             return fail("Attempted to apply RandomElement to the empty set.".into());
         }

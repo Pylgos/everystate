@@ -383,7 +383,7 @@ impl LazyFcn {
         }
         let (s0, p0) = (ev.st_touch.get(), ev.pr_touch.get());
         let d = self.domain(ev)?;
-        if !d.enumerable() {
+        if !d.enumerable() || d.long_pass() {
             return Ok(Value::LazyFcn(self.clone())); // stays lazy: only application and EXCEPT are possible
         }
         let dom = d.elems()?;
@@ -964,7 +964,7 @@ impl Evaluator {
                     } else if let Value::Set(fs) = &val {
                         // a small filtered set: keep its elements rather than the lazy filter (which holds the context)
                         if let SetK::Filter(f) = &fs.k {
-                            if f.s.enumerable() && matches!(f.s.size(), Ok(n) if n <= 1024) {
+                            if f.s.enumerable() && !f.s.long_pass() && matches!(f.s.size(), Ok(n) if n <= 1024) {
                                 if let Ok(e) = fs.elems() {
                                     *d.cval.borrow_mut() = Some(SetV::of(e.to_vec()));
                                 }
@@ -1498,6 +1498,18 @@ impl Evaluator {
 
     /// Iterate over all bindings of a list of bounds; f returns true to stop. Returns true if stopped.
     pub fn for_bindings(&self, bounds: &'static [Bound], ctx: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        self.bindings(bounds, ctx, false, f)
+    }
+    /// As `for_bindings`, for a caller that keeps nothing per binding: a set too large to keep is not
+    /// built, its elements are made one at a time (`SetV::walk`).
+    fn walk_bindings(&self, bounds: &'static [Bound], ctx: &C, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        self.bindings(bounds, ctx, true, f)
+    }
+    fn bindings(&self, bounds: &'static [Bound], ctx: &C, walk: bool, f: &mut dyn FnMut(&C) -> R<bool>) -> R<bool> {
+        #[inline(always)]
+        fn elems(s: &SetV, walk: bool) -> R<Elems<'_>> {
+            if walk { s.walk() } else { Ok(Elems::Kept(s.elems()?)) }
+        }
         if bounds.len() == 1 {
             let b = &bounds[0];
             let set = match &b.set {
@@ -1517,7 +1529,15 @@ impl Evaluator {
                     return Ok(false);
                 }
             }
-            let es = self.elems_at(&s, set)?;
+            let es = match elems(&s, walk) {
+                Ok(Elems::Kept(es)) => es,
+                // (an error, or subsets that are made: one name or one tuple here, several names below)
+                r => match (self.at_node(r, set)?, &b.tuple, &b.names) {
+                    (made, Some(t), _) => return made.until(&mut |x| f(&self.bind_tuple(t, x, ctx)?)),
+                    (made, None, Some(names)) if names.len() == 1 => return made.until(&mut |x| f(&cons(names[0], x.clone(), ctx))),
+                    _ => &[],
+                },
+            };
             if let Some(t) = &b.tuple {
                 for x in es {
                     if f(&self.bind_tuple(t, x, ctx)?)? {
@@ -1544,23 +1564,29 @@ impl Evaluator {
                 None => return eval_err("TLC cannot handle unbounded quantification.".into()),
             };
             let s = self.eval_set(set, ctx)?;
-            self.elems_at(&s, set)?;
+            self.at_node(elems(&s, walk), set)?;
             sets.push(s);
         }
         // TLC varies the FIRST bound variable fastest, so the last one is the outermost loop.
         struct Flat<'a> {
             name: Option<Name>,
             tuple: Option<&'static [Name]>,
-            es: &'a [Value],
+            /// None for a set that is not kept: `set` is walked
+            es: Option<&'a [Value]>,
+            set: &'a SetV,
         }
         let mut flat: Vec<Flat> = vec![];
         for (i, b) in bounds.iter().enumerate() {
-            let es = sets[i].elems()?;
+            let set = &*sets[i];
+            let es = match elems(set, walk)? {
+                Elems::Kept(es) => Some(es),
+                Elems::Made(_) => None,
+            };
             if let Some(t) = &b.tuple {
-                flat.push(Flat { name: None, tuple: Some(t), es });
+                flat.push(Flat { name: None, tuple: Some(t), es, set });
             } else {
                 for nm in b.names.as_ref().unwrap() {
-                    flat.push(Flat { name: Some(*nm), tuple: None, es });
+                    flat.push(Flat { name: Some(*nm), tuple: None, es, set });
                 }
             }
         }
@@ -1569,7 +1595,19 @@ impl Evaluator {
                 return f(c);
             }
             let b = &flat[i as usize];
-            for v in b.es {
+            let es = match b.es {
+                Some(es) => es,
+                None => {
+                    return b.set.walk()?.until(&mut |v| {
+                        let c2 = match b.tuple {
+                            Some(t) => ev.bind_tuple(t, v, c)?,
+                            None => cons(b.name.unwrap(), v.clone(), c),
+                        };
+                        rec(ev, flat, i - 1, &c2, f)
+                    })
+                }
+            };
+            for v in es {
                 let c2 = match b.tuple {
                     Some(t) => ev.bind_tuple(t, v, c)?,
                     None => cons(b.name.unwrap(), v.clone(), c),
@@ -1814,9 +1852,9 @@ impl Evaluator {
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
                 if *forall {
-                    Ok(Value::Bool(!self.for_bindings(bounds, ctx, &mut |c| Ok(!self.eval_bool(body, c)?))?))
+                    Ok(Value::Bool(!self.walk_bindings(bounds, ctx, &mut |c| Ok(!self.eval_bool(body, c)?))?))
                 } else {
-                    Ok(Value::Bool(self.for_bindings(bounds, ctx, &mut |c| self.eval_bool(body, c))?))
+                    Ok(Value::Bool(self.walk_bindings(bounds, ctx, &mut |c| self.eval_bool(body, c))?))
                 }
             }
             E::Choose { bound, body } => {
@@ -1825,19 +1863,38 @@ impl Evaluator {
                     None => return self.fail("TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x).".into(), n),
                 };
                 let s = self.eval_set(set, ctx)?;
-                let es = self.elems_at(&s, set)?;
                 // CHOOSE x \in S : TRUE, the usual way to pick an element: no binding needed
-                if matches!(body.e, E::Bool(true)) && bound.tuple.is_none() {
+                let first = matches!(body.e, E::Bool(true)) && bound.tuple.is_none();
+                let holds = |x: &Value| -> R<bool> {
+                    let c = match &bound.tuple {
+                        Some(t) => self.bind_tuple(t, x, ctx)?,
+                        None => cons(bound.names.as_ref().unwrap()[0], x.clone(), ctx),
+                    };
+                    self.eval_bool(body, &c)
+                };
+                let es = match self.at_node(s.walk(), set)? {
+                    Elems::Kept(es) => es,
+                    made => {
+                        let mut found = None;
+                        made.until(&mut |x| {
+                            if first || holds(x)? {
+                                found = Some(x.clone());
+                            }
+                            Ok(found.is_some())
+                        })?;
+                        match found {
+                            Some(x) => return Ok(x),
+                            None => &[],
+                        }
+                    }
+                };
+                if first {
                     if let Some(x) = es.first() {
                         return Ok(x.clone());
                     }
                 }
                 for x in es {
-                    let c = match &bound.tuple {
-                        Some(t) => self.bind_tuple(t, x, ctx)?,
-                        None => cons(bound.names.as_ref().unwrap()[0], x.clone(), ctx),
-                    };
-                    if self.eval_bool(body, &c)? {
+                    if holds(x)? {
                         return Ok(x.clone());
                     }
                 }
@@ -2373,7 +2430,7 @@ impl Evaluator {
         if bounds.len() == 1 && (bounds[0].tuple.is_some() || bounds[0].names.as_ref().unwrap().len() == 1) {
             let b = &bounds[0];
             let s = self.eval_set(b.set.as_ref().unwrap(), ctx)?;
-            if !s.enumerable() {
+            if !s.enumerable() || s.long_pass() {
                 return Ok(lazy());
             }
             if let (SetK::Interval(1, hi), None) = (&s.k, &b.tuple) {
@@ -2413,7 +2470,7 @@ impl Evaluator {
         let mut bsets: Vec<Rc<SetV>> = Vec::with_capacity(bounds.len());
         for b in bounds.iter() {
             let bs = self.eval_set(b.set.as_ref().unwrap(), ctx)?;
-            if !bs.enumerable() {
+            if !bs.enumerable() || bs.long_pass() {
                 return Ok(lazy());
             }
             bsets.push(bs);
@@ -2584,7 +2641,7 @@ impl Evaluator {
             }
             Value::LazyFcn(lf) => {
                 let d = lf.domain(self)?;
-                if d.enumerable() {
+                if d.enumerable() && !d.long_pass() {
                     drop(upd);
                     return self.except_with(lf.force(self)?, path, i, leaf, n);
                 }
@@ -2634,10 +2691,28 @@ impl Evaluator {
     }
     pub fn filter_elems(&self, f: &FilterSet) -> R<Vec<Value>> {
         self.in_state(f, || {
+            // Of a set that is never built, only as much is kept as TLC keeps of any set it constructs
+            // (TLCGlobals.setBound): what such a filter lets through could be as large as the set.
+            let most = if f.s.never_built() { 1_000_000 } else { usize::MAX };
             let mut out = Vec::new();
-            for x in f.s.elems()? {
-                if self.filter_pred(f, x)? {
-                    out.push(x.clone());
+            match f.s.walk()? {
+                Elems::Kept(es) => {
+                    for x in es {
+                        if self.filter_pred(f, x)? {
+                            out.push(x.clone());
+                        }
+                    }
+                }
+                made => {
+                    made.until(&mut |x| {
+                        if self.filter_pred(f, x)? {
+                            if out.len() == most {
+                                return eval_err(format!("Attempted to construct a set with too many elements (>{}).", most));
+                            }
+                            out.push(x.clone());
+                        }
+                        Ok(false)
+                    })?;
                 }
             }
             Ok(out)
@@ -2905,14 +2980,27 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let sub = SetV::new(SetK::Subset(self.eval_set(&a[1], ctx)?));
-                            let es = sub.elems()?;
+                            let es = sub.walk()?;
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
-                            for x in es {
-                                arr.set(tgt, x.clone());
-                                r = k();
-                                if r.is_err() {
-                                    break;
+                            match es {
+                                Elems::Kept(es) => {
+                                    for x in es {
+                                        arr.set(tgt, x.clone());
+                                        r = k();
+                                        if r.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                made => {
+                                    r = made
+                                        .until(&mut |x| {
+                                            arr.set(tgt, x.clone());
+                                            k()?;
+                                            Ok(false)
+                                        })
+                                        .map(|_| ())
                                 }
                             }
                             arr.set(tgt, Value::Undef);
@@ -2948,14 +3036,40 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let s = self.eval_set(&a[1], ctx)?;
-                            let es = s.elems()?;
+                            // The filter of a set that is never built is not built here either, as in TLC
+                            // (SetPredValue.elements): each element of that set is tested as it comes,
+                            // with the variable unassigned as it is when a filter is enumerated first.
+                            let test = s.unbuilt_filter();
+                            let es = match test {
+                                Some(f) => f.s.walk()?,
+                                None => s.walk()?,
+                            };
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
-                            for x in es {
-                                arr.set(tgt, self.settle(x.clone())?);
-                                r = k();
-                                if r.is_err() {
-                                    break;
+                            match (es, test) {
+                                (Elems::Kept(es), None) => {
+                                    for x in es {
+                                        arr.set(tgt, self.settle(x.clone())?);
+                                        r = k();
+                                        if r.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                (es, _) => {
+                                    r = es
+                                        .until(&mut |x| {
+                                            if let Some(f) = test {
+                                                arr.set(tgt, Value::Undef);
+                                                if !self.filter_test(f, x)? {
+                                                    return Ok(false);
+                                                }
+                                            }
+                                            arr.set(tgt, self.settle(x.clone())?);
+                                            k()?;
+                                            Ok(false)
+                                        })
+                                        .map(|_| ())
                                 }
                             }
                             arr.set(tgt, Value::Undef);
@@ -2990,7 +3104,7 @@ impl Evaluator {
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
                 if !*forall {
-                    self.for_bindings(bounds, ctx, &mut |c| {
+                    self.walk_bindings(bounds, ctx, &mut |c| {
                         self.enumerate(body, c, k)?;
                         Ok(false)
                     })?;

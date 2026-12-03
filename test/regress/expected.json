@@ -284,6 +284,71 @@
   "generated": 2,
   "distinct": 1
  },
+ "issue49-choose-and-quantify-over-subset": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue49-choose-and-quantify-over-ksubset": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue49-several-bounds": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue49-filter-of-subsets": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue49-random-element": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue49-function-over-a-filter": {
+  "exit": 0,
+  "generated": 2,
+  "distinct": 1
+ },
+ "issue49-ksubset-with-too-many-subsets": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue49-filter-that-keeps-too-many": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue49-random-element-of-too-many": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue49-compiled-code-walks": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 6
+ },
+ "issue49-states-from-a-subset": {
+  "exit": 12,
+  "generated": 44,
+  "distinct": 43
+ },
+ "issue49-states-through-a-filter-and-a-ksubset": {
+  "exit": 0,
+  "generated": 79,
+  "distinct": 79
+ },
+ "issue49-function-over-a-filter-in-a-step": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
+ },
  "issue60-counterexample-of-a-clean-run": {
   "exit": 0,
   "generated": 3,

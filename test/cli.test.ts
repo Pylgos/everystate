@@ -442,7 +442,8 @@ test('an invariant that names an earlier one is reported as when both are evalua
     fs.writeFileSync(path.join(dir, 'Shared.cfg'), `${model}\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`);
     return spawnSync(bin, [...args, 'Shared.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
   };
-  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));
+  // (without the times of day, which differ when a second passes between two runs)
+  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of')).replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, '');
   const [steps, inits] = ['INIT Init\nNEXT Next', 'INIT Every\nNEXT Stay'];
   // (the first line is TLC's; for an error in an initial state TLC's is the error itself, so none is given)
   const said: [string, string, string | null][] = [
@@ -618,4 +619,96 @@ test('a specification that reads Trace is searched by one worker', async () => {
   assert.ok(four.out.includes('The search continues with 1 worker instead of 4: the specification reads Trace.\n'), four.out);
   one.done();
   four.done();
+});
+
+// Issue 49: SUBSET of more than 20 elements and a kSubset too large to enumerate are walked, not built. The
+// order is TLC's: subsets by size, those of one size by position in the base (for strings, the order TLC met
+// them in), the first bound variable fastest. What is expected here is what TLC 2026.11.06 prints for this
+// module and writes with -dump: the values CHOOSE picks, the bindings of the two quantifiers, the trace
+// and the states in the order they were found.
+test('a set of subsets too large to build is walked in the order of TLC', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-walk-'));
+  const names = ['zeta', 'alpha', 'mid', 'beta', ...Array.from({ length: 26 }, (_, i) => 's' + i)].map(s => `"${s}"`).join(', ');
+  const body = `Names == {${names}}\nFew(s) == 1..8 \\subseteq s /\\ s \\subseteq 1..10\n`
+    + "ASSUME PrintT(CHOOSE s \\in SUBSET (1..30) : Cardinality(s) = 3 /\\ 30 \\in s)\nASSUME PrintT(CHOOSE s \\in SUBSET Names : Cardinality(s) = 2 /\\ \"beta\" \\in s)\n"
+    + "ASSUME PrintT(CHOOSE s \\in kSubset(10, 1..30) : 5 \\notin s)\nASSUME PrintT(CHOOSE s \\in kSubset(3, 1..300) : 299 \\in s)\n"
+    + "ASSUME \\A s \\in kSubset(9, 1..22), i \\in 1..2 : Few(s) => PrintT(<<s, i>>)\nASSUME \\A i \\in 1..2, s \\in kSubset(9, 1..22) : Few(s) => PrintT(<<s, i>>)\n"
+    + "VARIABLES x, y\nInit == x \\in SUBSET (1..21) /\\ Cardinality(x) <= 1 /\\ y = 0\nNext == /\\ y = 0 /\\ Cardinality(x) = 0\n        /\\ x' \\in SUBSET (1..21) /\\ Cardinality(x') = 2 /\\ (21 \\in x' \\/ 1 \\in x')\n        /\\ y' = 1\nInv == ~(y = 1 /\\ x = {2, 21})";
+  fs.writeFileSync(path.join(dir, 'Walk.tla'), `---- MODULE Walk ----\nEXTENDS Naturals, FiniteSets, FiniteSetsExt, TLC\n${body}\n====\n`);
+  fs.writeFileSync(path.join(dir, 'Walk.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+  const [a, b] = ['{1, 2, 3, 4, 5, 6, 7, 8, 9}', '{1, 2, 3, 4, 5, 6, 7, 8, 10}'];
+  const printed = ['{1, 2, 30}', '{"zeta", "beta"}', '{1, 2, 3, 4, 6, 7, 8, 9, 10, 11}', '{1, 2, 299}', ...[[a, 1], [b, 1], [a, 2], [b, 2], [a, 1], [a, 2], [b, 1], [b, 2]].map(([s, i]) => `<<${s}, ${i}>>`)];
+  const trace = 'Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ x = {}\n/\\ y = 0\n\nState 2: <Next line 13, col 9 to line 15, col 17 of module Walk>\n/\\ x = {2, 21}\n/\\ y = 1\n\n44 states generated, 43 distinct states found, 41 states left on queue.\n';
+  const found = ['{}', ...Array.from({ length: 21 }, (_, i) => `{${i + 1}}`), ...Array.from({ length: 20 }, (_, i) => `{1, ${i + 2}}`), '{2, 21}'];
+  for (const [args, env] of [[[], {}], [[], { EVERYSTATE_EVAL: 'tree' }], [['-workers', '2'], { EVERYSTATE_PAR_MIN: '1' }]] as [string[], Record<string, string>][]) {
+    const r = spawnSync(bin, [...args, '-dump', 'states', 'Walk.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+    const label = `${args.join(' ')} ${JSON.stringify(env)}`;
+    assert.equal(r.status, 12, label);
+    assert.ok(r.stdout.includes('\n' + printed.join('\n') + '\nComputing initial states...\n'), label + '\n' + r.stdout);
+    assert.ok(r.stdout.includes(trace), label + '\n' + r.stdout);
+    assert.deepEqual([...fs.readFileSync(path.join(dir, 'states.dump'), 'utf8').matchAll(/x = (.*)/g)].map(m => m[1]), found, label);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 49: what TLC does not enumerate is refused in its words: a kSubset of more than 2^31 - 1 subsets, or
+// one it cannot count in 63 bits; more than a million elements kept of a set that is only walked.
+test('a set of subsets that TLC refuses is refused with its message', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-limit-'));
+  fs.writeFileSync(path.join(dir, 'Limit.cfg'), '');
+  const java = 'Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.TLC.RandomElement(tlc2.value.impl.Value),\nbut it produced the following error:\n';
+  for (const [e, message] of [
+    ['\\E s \\in kSubset(15, 1..40) : 1 \\in s', 'Subset too large.'],
+    ['\\E s \\in kSubset(40, 1..100) : 1 \\in s', 'k=40 and n=100'],
+    ['(CHOOSE t \\in {s \\in kSubset(5, 1..50) : 1 \\notin s} : 2 \\in t) = {}', 'Attempted to construct a set with too many elements (>1000000).'],
+    ['RandomElement(kSubset(15, 1..40)) = {}', java + 'k=15 and n=40'],
+  ]) {
+    fs.writeFileSync(path.join(dir, 'Limit.tla'), `---- MODULE Limit ----\nEXTENDS Naturals, FiniteSets, FiniteSetsExt, TLC\nASSUME ${e}\n====\n`);
+    const r = spawnSync(bin, ['Limit.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 10, e);
+    assert.ok(r.stdout.includes(` of module Limit failed.\n${message}\n`), e + '\n' + r.stdout);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 49: RandomElement of a set of subsets that is walked makes the element at the position it draws. That
+// is the element it takes from the set built (here through a filter that keeps every subset), after one draw
+// as for any set, so a model draws what it drew before sets were walked: the first line is what the release
+// before printed for this module, when it built the 2^21 subsets.
+test('RandomElement of a walked set of subsets is the element at the position drawn', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-random-'));
+  fs.writeFileSync(path.join(dir, 'Draw.cfg'), '');
+  const drawn = (set: string) => {
+    fs.writeFileSync(path.join(dir, 'Draw.tla'), `---- MODULE Draw ----\nEXTENDS Naturals, FiniteSetsExt, TLC\nS == ${set}\nASSUME PrintT(<<RandomElement(S), RandomElement(S), RandomElement(S), RandomElement(1..1000)>>)\n====\n`);
+    const r = spawnSync(bin, ['Draw.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 0, set + '\n' + r.stdout);
+    return /^<<.*>>$/m.exec(r.stdout)![0];
+  };
+  assert.equal(drawn('SUBSET (1..21)'), '<<{1, 5, 7, 12, 13, 15, 19}, {8, 9, 11, 12, 14, 15, 19, 20, 21}, {4, 5, 7, 10, 11, 12, 14, 15, 17, 19, 20}, 490>>');
+  assert.equal(drawn('kSubset(9, 1..22)'), drawn('{s \\in kSubset(9, 1..22) : TRUE}'));
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 49: compiled code walks a quantifier with several bounds too. It used to ask for the elements of
+// every set, so over SUBSET of 21 to 26 elements it built the set the tree-walker walks (2.6 GB for 23), and
+// over a larger one the attempt failed and the tree-walker did the evaluation again. The trace is TLC's.
+test('compiled code walks a quantifier with several bounds over a set of subsets', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-each-'));
+  const body = "VARIABLE x\nS == SUBSET (1..30)\nInit == x = 1\nNext == x < 3 /\\ \\E s \\in SUBSET (1..21), i \\in 1..2 : s = {x, x + i} /\\ i = 1 /\\ x' = x + i\n"
+    + "Inv == /\\ \\E s \\in S, i \\in 1..2 : s = {x, x + i}\n       /\\ ~(\\A s \\in S, i \\in 1..2 : x + i + 20 \\notin s)\n       /\\ x < 3";
+  fs.writeFileSync(path.join(dir, 'Each.tla'), `---- MODULE Each ----\nEXTENDS Naturals, FiniteSets\n${body}\n====\n`);
+  fs.writeFileSync(path.join(dir, 'Each.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+  const trace = 'Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 1\n\nState 2: <Next line 6, col 9 to line 6, col 92 of module Each>\nx = 2\n\nState 3: <Next line 6, col 9 to line 6, col 92 of module Each>\nx = 3\n\n3 states generated, 3 distinct states found, 0 states left on queue.\n';
+  for (const env of [{}, { EVERYSTATE_EVAL: 'tree' }, { EVERYSTATE_STEP_CACHE: 'off' }] as Record<string, string>[]) {
+    const r = spawnSync(bin, ['Each.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env, EVERYSTATE_EVAL_STATS: '1' } });
+    assert.equal(r.status, 12, JSON.stringify(env));
+    assert.ok(r.stdout.includes(trace), JSON.stringify(env) + '\n' + r.stdout);
+    // (no compiled evaluation gave up on a set it could not build)
+    if (env.EVERYSTATE_EVAL !== 'tree') assert.match(r.stderr, /1 of 1 actions and 1 of 1 invariants compiled; [^\n]* 0 redone by the tree-walker after a failed attempt/, JSON.stringify(env));
+  }
+  fs.rmSync(dir, { recursive: true });
 });

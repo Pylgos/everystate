@@ -155,7 +155,26 @@ Error messages (exact; `ppr` = `Values.ppr(x.toString())`, see 3.4):
 - `SubsetValue` (`elementsNormalized`, V/SubsetValue.java:534-604): over the normalized base set, by
   **increasing cardinality** `k = 0,1,...,n`; within one `k`, index combinations in lexicographic order
   (`{e0,e1}, {e0,e2}, ..., {e1,e2}, ...`). The bit-counter enumerator (:762-809) is only reachable via
-  `elementsLexicographic()`.
+  `elementsLexicographic()`. Nothing is built and the size of the base is not limited: `\E`, `\A`,
+  CHOOSE and `x \in SUBSET S` go through any `SUBSET S` one subset at a time.
+- `KSubsetValue` (`FiniteSetsExt!kSubset`; V/KSubsetValue.java:50-56, `SubsetValue.kElements` :627-641,
+  `KElementEnumerator` :643-724): the index combinations of size `k` over the normalized base in
+  lexicographic order, one at a time; `{{}}` for `k = 0`, empty for `k < 0` or `k` above the size of the
+  base. Its limits are exceptions, not messages of their own: a count above 2^31 - 1 is
+  `IllegalArgumentException("Subset too large.")` when the enumerator is made (:657-660), a count that
+  does not fit 63 bits `"k=%s and n=%s"` (:616-618), and `size()` above 2^31 - 1 the latter too
+  (V/KSubsetValue.java:87-92). In an assumption they read "Evaluating assumption ... failed." and the
+  text; in a model TLC reports an unexpected exception, exit status 75.
+- A set TLC constructs element by element holds at most `TLCGlobals.setBound` = 1000000 of them
+  (`-maxSetSize`; tlc2/TLCGlobals.java:132, V/ValueVec.java:90-94): the next one is
+  `"Attempted to construct a set with too many elements (>1000000)."`. That covers `{e : x \in S}`
+  (counted before duplicates are removed) and `SetPredValue.toSetEnum` (:294-310), hence a quantifier
+  or CHOOSE over `{x \in S : P}` (2.1), but neither `x \in {x \in S : P}` as an assignment, which filters
+  `S` as it goes (:350-408), nor `SubsetValue.toSetEnum`, which allocates the vector whole.
+- `RandomElement` (tlc2/module/TLC.java:381-437) builds every set that is not a set of functions,
+  records or tuples or an interval (`toSetEnum`), so of `SUBSET S` it needs 2^|S| subsets in memory, and
+  refuses 31 or more elements in S (`SubsetValue.size`, V/SubsetValue.java:184-197: "Overflow when
+  computing the number of elements in:"); of a `kSubset` it refuses more than 2^31 - 1 subsets.
 - `SetOfFcnsValue` (V/SetOfFcnsValue.java:458-640): empty if domain nonempty and range empty;
   otherwise an odometer over the normalized domain where the **last domain element varies fastest**
   (`for (int i = len-1; i >= 0; i--)`, :538-549, :623-634); each position iterates
