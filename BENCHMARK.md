@@ -275,6 +275,46 @@ combinations do not repeat. What is left of the gain then is the search on ids: 
 made opaque to the analysis took 29.6 s before and 26.0 s after with one worker, 7.2 s and 7.1 s
 with four.
 
+## Invariants that name one another; fields of wide records (2026-12-01)
+
+An invariant that names one listed before it in the configuration (`Inv == TypeOK /\ IInv` after
+`TypeOK`) does not evaluate that one a second time, and the invariants of initial states run as
+compiled code (ARCHITECTURE.md, "Compiled plans"). Two of the 12 models have such invariants. CPU
+seconds, one worker, median of 7 runs, the two builds in turn, on the machine below while it was busy:
+
+| model | distinct | invariants | before | now | ratio |
+|---|---:|---|---:|---:|---:|
+| SimpleRegular | 277,726 | `PCorrect TypeOK Inv` | 2.75 | 2.19 | 0.80 |
+| MCBakery (every state is initial) | 655,200 | `MutualExclusion TypeOK Inv` | 7.76 | 6.67 | 0.86 |
+| the other ten, total | | | 66.26 | 66.38 | 1.00 |
+
+MCBakery executes 51.0 billion instructions instead of 63.7 billion (valgrind). Each of the other ten
+is within 2.4 % (Paxos 1.02, Barriers 0.98), which is noise; TCommit's 34 states take 5 to 7 ms.
+Measured again on top of the invariant memo (one evaluation per combination of the values a conjunct
+reads), which leaves out an invariant known to hold: SimpleRegular 2.14 -> 1.61 (0.75, median of 7),
+MCBakery 5.97 -> 5.15 (0.86, median of 5).
+Compiling the invariants of initial states without the first change measured within noise on
+MCBakery, whose `TypeOK` is mostly evaluated by the tree-walker.
+
+A compiled field read `r.f` looks first where `f` was in the record read at the same place before.
+A model made for it: one record variable of which a guard and an invariant read every field by name,
+65,536 states. CPU seconds, median of 7, and instructions executed with the step cache off:
+
+| fields | before | now | ratio | instructions |
+|---:|---:|---:|---:|---:|
+| 4 | 0.159 | 0.158 | 0.99 | -1.7 % |
+| 8 | 0.338 | 0.337 | 1.00 | -4.2 % |
+| 16 | 1.149 | 1.078 | 0.94 | -10.0 % |
+| 32 | 2.244 | 1.997 | 0.89 | -20.9 % |
+| 64 | 5.743 | 3.944 | 0.69 | |
+
+It matters for wide records only. In tlaplus/Examples 95 % of the record constructors and record sets
+have at most 6 fields and the widest in a model has 13; on those models the instruction counts move
+by 0.2 % or less (StaleShrinkV6Wait2x, Paxos, the two SDP_Verification models; ACP_SB_TLC -1.2 %).
+A binary search over the names, which are sorted, was measured as the alternative and is slower than
+the scan it replaces: 1 to 2 % more instructions for 2 to 8 fields, and in CPU time 1.11x at 8 fields,
+1.22x at 16, 1.08x at 32 and equal at 64, although it executes fewer instructions from 32 fields on.
+
 ## Machine and versions
 
 - Intel Xeon @ 2.10 GHz, 4 cores (1 thread per core), 15 GB RAM, Linux 6.18 (Firecracker VM), shared

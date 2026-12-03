@@ -9,6 +9,20 @@ const INV = 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n';
 // issue 10: a definition whose value is a lazy filtered set, first read inside Print, kept its first value
 const stale = (R, Inv, extra = '') => m('T', 'TLC, FiniteSets, Naturals', `VARIABLE b\n${extra}\nR == ${R}\nId(x) == x\nInit == b = FALSE\nNext == b' = TRUE\nInv == ${Inv}`);
 const P = 'Print(0, R = {})';
+// issue 43: invariants that name one another
+const SHARED = `VARIABLES x, y
+TypeOK == x \\in 0..3 /\\ y \\in 0..5
+Tight == x \\in 0..3 /\\ y \\in 0..2
+Small == TypeOK /\\ x + y < 5
+Loose == TypeOK /\\ x + y < 7
+Nested == \\A i \\in 0..1 : TypeOK /\\ (Small => x + y + i < 5)
+TightSmall == Tight /\\ x + y < 5
+NotTight == ~Tight \\/ y < 2
+Step == ENABLED (x' = x + 1 /\\ y' = y /\\ TypeOK')
+Init == x \\in 0..1 /\\ y \\in 0..1
+Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y
+        \\/ y < 3 /\\ y' = y + 1 /\\ x' = x`;
+const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
 export const cases = [
   { name: 'issue18-cardinality-of-nested-filter', cfg: INV, tla: m('T', 'FiniteSets, Naturals', `Keys == {"p", "q"} \\X {"x", "y"}\nVARIABLE on\nInit == on = [k \\in Keys |-> FALSE]\nNext == \\E k \\in Keys : on' = [on EXCEPT ![k] = TRUE]\nOpen == {k \\in Keys : on[k]}\nInv == Cardinality({k \\in Open : k[1] = "p"}) <= 1`) },
   ...[['cross', '{k \\in {0} \\X {0} : b}'], ['tuple-pattern', '{<<x, y>> \\in {0} \\X {0} : b}'], ['subset', '{k \\in SUBSET {0} : b}'], ['fcnset', '{f \\in [{0} -> {0}] : b}'],
@@ -76,4 +90,25 @@ export const cases = [
   { name: 'issue49-large-ksubset-is-finite', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, FiniteSets, FiniteSetsExt', "ASSUME IsFiniteSet(kSubset(10, 1..30)) /\\ Cardinality(kSubset(10, 1..30)) = 30045015\nASSUME SUBSET (1..30) = SUBSET (1..30) /\\ SUBSET (1..30) # SUBSET (1..31)\nVARIABLE x\nInit == x = 0\nNext == x' = x") },
   // issue 60: after a run without a violation, CounterExample is the empty graph and its trace is empty
   { name: 'issue60-counterexample-of-a-clean-run', cfg: 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, TLC, TLCExt', "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == CounterExample = [action |-> {}, state |-> {}] /\\ ToTrace(CounterExample) = <<>>") },
+  // issue 43: an invariant found true is not evaluated again inside a later one that names it
+  // (`Small == TypeOK /\ ...` after TypeOK). The result is that of evaluating both: the later one fails
+  // where the earlier holds; the earlier one fails, in either order; named inside a quantifier, under a
+  // negation, in the next state (which is another state), listed twice; in a step and in an initial state
+  ...Object.entries({ 'later-fails': 'TypeOK Small', 'includer-first': 'Small TypeOK', 'earlier-fails': 'Tight TightSmall', 'earlier-fails-inside': 'TightSmall Tight', 'in-a-quantifier': 'TypeOK Small Nested',
+    'listed-twice': 'TypeOK TypeOK Small', negated: 'Tight NotTight', holds: 'TypeOK Loose', 'in-the-next-state': 'TypeOK Step' })
+    .map(([n, invs]) => ({ name: 'issue43-invariant-in-invariant-' + n, cfg: INVS(invs), tla: m('T', 'Naturals', SHARED) })),
+  ...[['fails', 'TypeOK Inv'], ['holds', 'TypeOK Fine']].map(([n, invs]) => ({ name: 'issue43-invariant-in-invariant-initial-state-' + n, cfg: INVS(invs),
+    tla: m('T', 'Naturals', "VARIABLES x, y\nTypeOK == x \\in 0..9 /\\ y \\in 0..9\nInv == TypeOK /\\ x + y < 18\nFine == TypeOK /\\ x + y < 19\nInit == TypeOK\nNext == UNCHANGED <<x, y>>") })),
+  // ... and where the search skips an invariant it knows to hold (a step that changes nothing its conjuncts
+  // read, or values seen before), a later one that names it still takes it for true
+  ...[['holds', 'ZW'], ['fails', 'ZWbad']].map(([n, last]) => ({ name: 'issue43-invariant-in-invariant-known-to-hold-' + n, cfg: INVS('TypeOK XY ' + last),
+    tla: m('T', 'Naturals', "VARIABLES x, y, z, w\nTypeOK == x \\in 0..3 /\\ y \\in 0..3 /\\ z \\in 0..6 /\\ w \\in 0..2\nXY == TypeOK /\\ x + y < 7\nZW == XY /\\ TypeOK /\\ z + w < 9\nZWbad == XY /\\ TypeOK /\\ z + w < 7\nInit == x = 0 /\\ y = 0 /\\ z = 0 /\\ w = 0\n"
+      + "Next == \\/ x < 3 /\\ x' = x + 1 /\\ UNCHANGED <<y, z, w>>\n        \\/ y < 3 /\\ y' = y + 1 /\\ UNCHANGED <<x, z, w>>\n        \\/ z < 6 /\\ z' = z + 1 /\\ UNCHANGED <<x, y, w>>\n        \\/ z = 6 /\\ w < 2 /\\ w' = w + 1 /\\ UNCHANGED <<x, y, z>>") })),
+  // ... and an invariant that holds under the substitution of an instance says nothing about the same
+  // definition outside the instance
+  { name: 'issue43-invariant-of-an-instance-is-another-invariant', file: 'Issue43.tla', also: ['Issue43Base.tla'], cfg: 'SPECIFICATION Spec\nPROPERTIES IProp RootProp\nCHECK_DEADLOCK FALSE\n' },
+  // issue 41: compiled code looks for a field first where it was in the record read at that place before;
+  // here one place reads records that have the field first, second and third
+  ...[['holds', 9], ['fails', 8]].map(([n, k]) => ({ name: 'issue41-field-at-different-places-' + n, cfg: INV,
+    tla: m('T', 'Naturals', `VARIABLE s\nRecs == {[a |-> 0, b |-> 0, v |-> 3], [a |-> 0, v |-> 2], [v |-> 1], [v |-> 4, z |-> 0]}\nInit == s = [v |-> 1]\nNext == s.v < 5 /\\ s' \\in Recs\nInv == s.v + s.v < ${k}`) })),
 ];

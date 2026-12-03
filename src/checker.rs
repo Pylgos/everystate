@@ -1533,21 +1533,21 @@ impl<'a> Checker<'a> {
             return Some(self.error(self.describe_err(&e, true), one(-1)));
         }
         if unseen {
-            for inv in &m.invariants {
-                match self.eval_pred(inv, &s, None) {
+            if let Some((ii, res)) = self.broken_invariant(&s, None) {
+                let inv = &m.invariants[ii];
+                match res {
                     Err(e) => {
                         let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, true)), one(-1));
                         r.code = Some(2111);
                         return Some(r);
                     }
-                    Ok(false) => {
+                    Ok(_) => {
                         let mut r = self.result("invariant-init");
                         r.name = Some(inv.name.clone());
                         r.trace = one(id);
                         r.print_summary = false;
                         return Some(r);
                     }
-                    Ok(true) => {}
                 }
             }
             for p in &m.implied_inits {
@@ -1857,8 +1857,32 @@ impl<'a> Checker<'a> {
             }
         }
     }
-    /// An invariant in a state: compiled code when there is some and it succeeds, else the tree-walker.
-    pub(crate) fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {
+    /// The first invariant that does not hold in `s`, with what evaluating it gave (false or the
+    /// failure); None when all hold. An invariant is evaluated only where those before it hold in `s`,
+    /// which its compiled plan counts on (`compile::compile`). The search checks every new state with
+    /// this, an initial state too. `ids`: the ids of `s` in a search on ids, after `invariants_known`
+    /// was asked about it: an invariant known to hold is not evaluated then, and one found to hold is
+    /// noted.
+    pub(crate) fn broken_invariant(&self, s: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> Option<(usize, R<bool>)> {
+        for i in 0..self.model.invariants.len() {
+            let known = ids.is_some() && !self.invariant_needed(i);
+            // (with debug assertions an invariant known to hold is evaluated all the same)
+            if known && !cfg!(debug_assertions) {
+                continue;
+            }
+            let res = self.eval_invariant(i, s);
+            assert!(!known || matches!(res, Ok(true)), "invariant {}: a state known to satisfy it does not", self.model.invariants[i].name);
+            match (res, ids) {
+                (Ok(true), Some(row)) if !known => self.invariant_holds(i, row),
+                (Ok(true), _) => {}
+                (res, _) => return Some((i, res)),
+            }
+        }
+        None
+    }
+    /// An invariant in a state where those before it hold: compiled code when there is some and it
+    /// succeeds, else the tree-walker.
+    fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {
         if let Some(plans) = &self.plans {
             let ev = self.ev;
             ev.set_state(s, None);
@@ -2304,15 +2328,12 @@ impl<'a> Checker<'a> {
                     return self.error(self.describe_err(&e, true), trace);
                 }
                 if unseen {
-                    for (ii, inv) in m.invariants.iter().enumerate() {
-                        // (the search on ids: an invariant known to hold in this state is not evaluated)
-                        let known = idmode && !self.invariant_needed(ii);
-                        if known && !cfg!(debug_assertions) {
-                            continue;
-                        }
-                        let holds = self.eval_invariant(ii, &t);
-                        assert!(!known || matches!(holds, Ok(true)), "invariant {}: a state known to satisfy it does not", inv.name);
-                        match holds {
+                    // (the search on ids: an invariant known to hold in this state is not evaluated)
+                    let rows = idrows.borrow();
+                    let ids = if idmode { Some(rows.row(i, nv).unwrap_or(&recipe_row)) } else { None };
+                    if let Some((ii, res)) = self.broken_invariant(&t, ids) {
+                        let inv = &m.invariants[ii];
+                        match res {
                             Err(e) => {
                                 let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), Some(self.trace_plus(sid, &t, ai, id)));
                                 r.code = Some(2111);
@@ -2324,7 +2345,7 @@ impl<'a> Checker<'a> {
                                 }
                                 return r;
                             }
-                            Ok(false) => {
+                            Ok(_) => {
                                 let mut r = self.result("invariant");
                                 r.name = Some(inv.name.clone());
                                 r.trace = Some(self.trace_plus(sid, &t, ai, id));
@@ -2332,12 +2353,6 @@ impl<'a> Checker<'a> {
                                     r.queue = r.queue.saturating_sub(1);
                                 }
                                 return r;
-                            }
-                            Ok(true) => {
-                                if idmode && !known {
-                                    let r = idrows.borrow();
-                                    self.invariant_holds(ii, r.row(i, nv).unwrap_or(&recipe_row));
-                                }
                             }
                         }
                     }

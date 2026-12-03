@@ -426,3 +426,48 @@ test('a name used before the module has it is an unknown operator, as in SANY', 
   }
   fs.rmSync(dir, { recursive: true });
 });
+
+// Issue 43: the compiled form of an invariant does not evaluate again an invariant listed before it
+// (`Inv == TypeOK /\ ...` after TypeOK), in a step or in an initial state. What is reported is what the
+// tree-walker reports, which evaluates everything: the invariant TLC names, the same trace, and an error
+// in the part that is evaluated.
+test('an invariant that names an earlier one is reported as when both are evaluated', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-inv-'));
+  fs.writeFileSync(path.join(dir, 'Shared.tla'), [
+    '---- MODULE Shared ----', 'EXTENDS Naturals', 'VARIABLE f', 'TypeOK == f \\in [0..1 -> 0..2]', 'Inv == TypeOK /\\ f[0] + f[1] < 4', 'Wide == TypeOK /\\ f[0] + f[1] < 5',
+    'Loose == f[0] + f[1] < 5', 'Bad == TypeOK /\\ f[f[0] + f[1]] >= 0', 'Init == f = [i \\in 0..1 |-> 0]', "Next == \\E i \\in 0..1 : f[i] < 2 /\\ f' = [f EXCEPT ![i] = @ + 1]",
+    'Every == f \\in [0..1 -> 0..2]', 'Stay == UNCHANGED f', '====', ''].join('\n'));
+  const run = (model: string, invs: string, env: Record<string, string> = {}, args: string[] = []) => {
+    fs.writeFileSync(path.join(dir, 'Shared.cfg'), `${model}\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`);
+    return spawnSync(bin, [...args, 'Shared.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+  };
+  const report = (out: string) => out.slice(out.indexOf('Error:'), out.lastIndexOf('The depth of'));
+  const [steps, inits] = ['INIT Init\nNEXT Next', 'INIT Every\nNEXT Stay'];
+  // (the first line is TLC's; for an error in an initial state TLC's is the error itself, so none is given)
+  const said: [string, string, string | null][] = [
+    [steps, 'TypeOK Inv', 'Error: Invariant Inv is violated.'], [steps, 'Inv TypeOK', 'Error: Invariant Inv is violated.'], [inits, 'TypeOK Inv', 'Error: Invariant Inv is violated by the initial state:'],
+    [steps, 'TypeOK Bad', 'Error: Evaluating invariant Bad failed.'], [inits, 'TypeOK Bad', null],
+  ];
+  for (const [model, invs, line] of said) {
+    const tree = run(model, invs, { EVERYSTATE_EVAL: 'tree' });
+    assert.notEqual(tree.status, 0, invs);
+    if (line) assert.equal(tree.stdout.split('\n').find(l => l.startsWith('Error: ')), line, invs);
+    for (const [args, env] of [[[], {}], [[], { EVERYSTATE_STEP_CACHE: 'off' }], [['-workers', '2'], { EVERYSTATE_PAR_MIN: '1' }]] as [string[], Record<string, string>][]) {
+      const r = run(model, invs, env, args);
+      assert.equal(r.status, tree.status, `${invs} ${args.join(' ')} ${JSON.stringify(env)}`);
+      assert.equal(report(r.stdout), report(tree.stdout), `${invs} ${args.join(' ')} ${JSON.stringify(env)}`);
+    }
+  }
+  // (TypeOK was not evaluated again: its membership test is handed to the tree-walker each time, and that
+  // happens as often with Wide after it as with Loose, which is Wide without TypeOK; twice as often
+  // with Wide before it. Else this test compares the old path with itself.)
+  const handed = (model: string, invs: string) => Number(/(\d+) fallback expressions/.exec(run(model, invs, { EVERYSTATE_EVAL_STATS: '1' }).stderr)![1]);
+  for (const model of [steps, inits]) {
+    const once = handed(model, 'TypeOK Loose');
+    assert.ok(once > 0, model);
+    assert.equal(handed(model, 'TypeOK Wide'), once, model);
+    assert.equal(handed(model, 'Wide TypeOK'), 2 * once, model);
+  }
+  fs.rmSync(dir, { recursive: true });
+});

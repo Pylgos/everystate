@@ -245,6 +245,20 @@ once. Three rules keep it equal to the tree-walker:
 A plan that falls back more than four times per evaluation over its first 512 evaluations is switched off
 (`Usage`). `EVERYSTATE_EVAL=tree` turns compilation off.
 
+A compiled field read `r.f` remembers where `f` was in the record it read last and looks there first; the
+names are scanned only when a record with other fields comes by. (A binary search over the sorted names
+measured slower than the scan for records of up to 32 fields.)
+
+The search evaluates the invariants of a new state, an initial state too, with
+`Checker::broken_invariant` only: in the order of the configuration, up to the first that does not hold
+(the search on ids leaves out an invariant it knows to hold in the state, `Checker::invariants_known`).
+The plan of an invariant counts on it: where it names an invariant listed before it, as
+`Inv == TypeOK /\ IInv` does after `TypeOK`, the plan has TRUE there and does not evaluate that
+definition again (`Comp::held`; only for an invariant that is the name of a definition and stands in no
+context, because under the substitution of an instance the same definition means something else). The
+tree-walker evaluates everything, so an invariant without a plan, or whose plan failed or is switched
+off, is not affected, nor are simulation and conformance, which evaluate invariants with the tree-walker.
+
 **3. The step cache (`stepcache.rs`, recorded and consulted in `compile.rs`; on by default, native only).**
 A *unit* is what is left of a compiled action below its top-level disjunctions, existential quantifiers
 and inlined definitions. While a unit runs, the compiled code records what it reads of the current state
@@ -320,8 +334,8 @@ every invariant, so a conjunct that reads nothing the step changed still holds; 
 looked up in its own `StepMemo` by the ids of the values it reads (`Checker::invariants_known`).
 When every conjunct of every invariant is known, the new state takes the path of a state nothing
 looks at: no values are built for it. Otherwise the invariants with a conjunct that is not known
-are evaluated whole, as before, by the code that reports a violation, and the conjuncts are noted
-when they hold. A conjunct whose reads cannot be told, or that may not give the same every time,
+are evaluated whole, as before, by the code that reports a violation (`Checker::broken_invariant`),
+and the conjuncts are noted when they hold. A conjunct whose reads cannot be told, or that may not give the same every time,
 keeps its invariant evaluated on every new state. Initial states are evaluated.
 
 **5. Parallel search (`par.rs`).** Each worker thread builds its own model and evaluator. A level of the
@@ -475,6 +489,9 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
 - **The loop body of `Checker::search`** (constraints, fingerprint, invariants, action properties, the
   order of `TLCGet("level")` updates) and `par::expand` / `par::expand_init`: they are two copies of the
   same steps and must stay in step.
+- **The invariants of a state**: a compiled invariant is right only where those before it hold, so
+  nothing runs one by itself: the search and the workers call `Checker::broken_invariant` (see "Compiled
+  plans").
 - **Where a periodic liveness check may run**: `Checker::search` and `Par::merge_checked` test
   `sid == live_next` at the same point, before state `sid` is expanded; both call `liveness::expanded`
   after state `sid` is expanded when `onfly` is set.
