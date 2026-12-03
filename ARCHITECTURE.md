@@ -96,7 +96,7 @@ the string table and the settings as well as for the memory.
 | `src/hashcons.rs` | Hash-consing: one node per distinct value in a per-thread table, and a dense id for it (Booleans and small integers are immediate ids); the word and shape of a value by id. See "Value ids". |
 | `src/intern.rs` | Interned names and strings (see "String order"), the error types (`Fail`, `R<T>`), the worker-thread "impure" flag. |
 | `src/eval.rs` | The tree-walking evaluator and enumerator: `eval`, `enumerate`, ENABLED, lazy values. The reference semantics. |
-| `src/compile.rs` | Actions and invariants compiled to closures; the step cache's recording and its on/off policy. |
+| `src/compile.rs` | Actions, invariants and state constraints compiled to closures; the step cache's recording and its on/off policy. |
 | `src/stepcache.rs` | The step cache: its set-associative table of templates and leaves keyed on value ids, the entry format (successors as ids, or as changes with their words), and the memos of changes applied (`Applied`, `Words`, `Located`). |
 | `src/stepmemo.rs` | Action properties and invariants in a search on ids: which variables a predicate reads (`Reads`), the conjuncts of an invariant, and the memo of the value combinations a predicate was found to hold for (`StepMemo`). See "The flat path". |
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
@@ -248,10 +248,11 @@ in init mode it assigns unprimed variables in `ev.cur`. `eval` computes values. 
 LET definitions are delayed (`Lazy`, `Bind::LetLazy`) and evaluated on first use, as in TLC. This path
 is the reference: it words every error, and everything else falls back to it.
 
-**2. Compiled plans (`compile.rs`, the default).** Before the search `compile` turns each action and each
-invariant into a tree of closures over a frame of slots: names are resolved to a variable index, a slot or
-a constant; definitions with value parameters are inlined; which conjunct assigns which variable is decided
-once. Three rules keep it equal to the tree-walker:
+**2. Compiled plans (`compile.rs`, the default).** Before the search `compile` turns each action, each
+invariant and each state constraint (CONSTRAINT; the search and its workers evaluate one through
+`Checker::eval_constraint`) into a tree of closures over a frame of slots: names are resolved to a
+variable index, a slot or a constant; definitions with value parameters are inlined; which conjunct
+assigns which variable is decided once. Three rules keep it equal to the tree-walker:
 
 - What the compiler does not handle becomes a *fallback*: that expression is evaluated by the tree-walker
   in a context rebuilt from the frame (`fb`, `fb_act`). Coverage affects speed only.
@@ -352,6 +353,11 @@ conjunct (`stepmemo::conjuncts`: a conjunction is taken apart, also behind the n
 without parameters, so `TypeOK` is one conjunct per variable). The state a step comes from satisfies
 every invariant, so a conjunct that reads nothing the step changed still holds; one that does is
 looked up in its own `StepMemo` by the ids of the values it reads (`Checker::invariants_known`).
+A new state that was computed on values (a miss of the step cache, a unit without it) is asked
+about by ids too: its strings and the values built for it are interned first (`Rows::interned`),
+as they would be when its row is kept, and the invariants, if evaluated, see the values as they were.
+A worker of the parallel search keeps no rows, so there the interning is extra work: it stops for a
+while when it saves too few evaluations (`Keying` in `par.rs`).
 When every conjunct of every invariant is known, the new state takes the path of a state nothing
 looks at: no values are built for it. Otherwise the invariants with a conjunct that is not known
 are evaluated whole, as before, by the code that reports a violation (`Checker::broken_invariant`),

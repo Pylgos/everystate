@@ -689,8 +689,8 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         let act = acts[i];
         let fp: R<Option<u64>> = (|| {
             level.set(lvl as i64 + 1);
-            for c in &m.constraints {
-                if !ck.eval_pred(c, t, None)? {
+            for c in 0..m.constraints.len() {
+                if !ck.eval_constraint(c, t)? {
                     return Ok(None);
                 }
             }
@@ -894,9 +894,16 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         out.ent.push(Ent { fp, act: rows.meta.found[i].act, kind: CAND, len: (out.bytes.len() - mark) as u32 });
         // (an invariant known to hold in this state is not evaluated, and no values are built when all
         // are: `Checker::invariants_known`; with debug assertions they are evaluated all the same)
-        if !m.invariants.is_empty() && (!ck.invariants_known(cur, row) || cfg!(debug_assertions)) {
+        // (asked by ids, for which the values of the candidate are interned while that pays: `Keying`)
+        let keyed = !m.invariants.is_empty() && scratch.keying.on() && rows.interned(i, nv, &mut scratch.key_row);
+        let ids = if keyed { &scratch.key_row } else { row };
+        let known = m.invariants.is_empty() || ck.invariants_known(cur, ids);
+        if keyed {
+            scratch.keying.note(ck.interning_paid(row));
+        }
+        if !known || cfg!(debug_assertions) && !m.invariants.is_empty() {
             let t = StateData::new(row.iter().map(|&x| rows.value(x)).collect());
-            if ck.broken_invariant(&t, Some(row)).is_some() {
+            if ck.broken_invariant(&t, Some(ids)).is_some() {
                 return Some(Event::Check);
             }
         }
@@ -916,8 +923,8 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
     let m = ck.model;
     ck.ev.stats.level.set(1);
     let fp: R<Option<u64>> = (|| {
-        for c in &m.constraints {
-            if !ck.eval_pred(c, s, None)? {
+        for c in 0..m.constraints.len() {
+            if !ck.eval_constraint(c, s)? {
                 return Ok(None);
             }
         }
@@ -1056,6 +1063,9 @@ struct Scratch {
     fps: Vec<Option<u64>>,
     /// the row of a candidate noted as a recipe
     recipe_row: Vec<crate::hashcons::Id>,
+    /// the row of a candidate that was found on values, as ids (`Rows::interned`)
+    key_row: Vec<crate::hashcons::Id>,
+    keying: Keying,
     /// numbered levels: this thread's ids of numbers, the parent's numbers, an encoding, a blank state
     nums: Nums,
     pnums: Vec<u32>,
@@ -1063,6 +1073,43 @@ struct Scratch {
     blank: Option<StateRef>,
     /// with action properties: the successor of the step being looked at
     step: Option<StateRef>,
+}
+/// Whether a worker interns the values of a candidate (`Rows::interned`) to ask the memos of the
+/// invariants about it. The search on one thread interns them anyway when it keeps the state; a worker
+/// sends them on as bytes or numbers, so here interning has to save evaluations. After a window of
+/// candidates in which it did so for fewer than one in sixteen (`Checker::interning_paid`; the memos
+/// start empty), the worker leaves it for a while, twice as long after each such window.
+#[derive(Default)]
+struct Keying {
+    asked: u32,
+    paid: u32,
+    pause: u64,
+    wait: u64,
+}
+impl Keying {
+    const WINDOW: u32 = 1 << 8;
+    /// The next candidate is to be interned.
+    fn on(&mut self) -> bool {
+        if self.pause == 0 {
+            return true;
+        }
+        self.pause -= 1;
+        false
+    }
+    /// A candidate was interned; `paid`: that saved an evaluation.
+    fn note(&mut self, paid: bool) {
+        self.asked += 1;
+        self.paid += paid as u32;
+        if self.asked == Self::WINDOW {
+            if self.paid < Self::WINDOW / 16 {
+                self.wait = (self.wait * 2).max(16 * Self::WINDOW as u64);
+                self.pause = self.wait;
+            } else {
+                self.wait = 0;
+            }
+            (self.asked, self.paid) = (0, 0);
+        }
+    }
 }
 /// The state of `slot`, to be given other values: another one when something kept it.
 fn reused(slot: &mut Option<StateRef>, nv: usize) -> StateRef {

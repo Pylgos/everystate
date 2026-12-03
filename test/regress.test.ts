@@ -17,6 +17,8 @@ const SETTINGS: [string, Record<string, string>, string[]][] = [
   ['no step cache', { EVERYSTATE_STEP_CACHE: 'off' }, []],
   ['step cache forced', { EVERYSTATE_STEP_CACHE: 'always' }, []],
   ['2 workers', {}, ['-workers', '2']],
+  // (a level goes to the workers only when it is large: here from the first one)
+  ['2 workers on every level', { EVERYSTATE_PAR_MIN: '1' }, ['-workers', '2']],
 ];
 type Case = { name: string; cfg?: string; tla?: string; file?: string; also?: string[] };
 for (const c of cases as Case[]) {

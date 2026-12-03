@@ -1,7 +1,7 @@
-//! A compiled form of actions and invariants (the default; EVERYSTATE_EVAL=tree turns it off); the tree-walker of eval.rs stays
+//! A compiled form of actions, invariants and state constraints (the default; EVERYSTATE_EVAL=tree turns it off); the tree-walker of eval.rs stays
 //! the reference.
 //!
-//! Before the search each top-level action and each invariant is turned into a tree of closures:
+//! Before the search each top-level action, each invariant and each CONSTRAINT is turned into a tree of closures:
 //! identifiers are resolved to what they denote (a state variable's index, a slot of a frame, a constant),
 //! applications of definitions with value parameters are inlined, and the enumerator's work (which
 //! conjunct assigns which primed variable, which leave variables unchanged, where the branches are) is
@@ -3210,6 +3210,8 @@ pub struct Counters {
 pub struct Plans {
     pub actions: Vec<Option<ActPlan>>,
     pub invariants: Vec<Option<PredPlan>>,
+    /// the state constraints (CONSTRAINT), compiled as the invariants are
+    pub constraints: Vec<Option<PredPlan>>,
     pub n: Counters,
     blank: StateRef,
     /// the step cache, when it is on
@@ -3261,7 +3263,7 @@ pub fn enabled() -> bool {
 
 /// `cache`: with the step cache, unless the environment turns it off (`cache_enabled`).
 pub fn compile(model: &crate::model::Model, cache: bool) -> Plans {
-    let mut cache_on = cache && cache_enabled();
+    let cache_on = cache && cache_enabled();
     let mut plan_id: u32 = 0;
     let mut units = vec![];
     let mut actions = vec![];
@@ -3298,33 +3300,33 @@ pub fn compile(model: &crate::model::Model, cache: bool) -> Plans {
         actions.push(Some(ActPlan { run, frame: StateData::blank(c.nslots.max(1)), use_: Usage::default(), skel }));
     }
     let with_cache = cache_on;
-    cache_on = false; // (invariants are not cached)
-    let mut invariants = vec![];
+    // (invariants and constraints are not cached)
+    let mut pred = |p: &crate::model::Pred, held: &[usize]| {
+        let mut seen = HashSet::new();
+        let mut c = Comp::new(false, plan_id);
+        c.held = held.to_vec();
+        plan_id += 1;
+        let root = if impure(p.e, &mut seen) || level_of(p.e) > 1 { None } else { root_scope(&p.ctx, &mut c, &mut seen) };
+        let (root, clear) = root?;
+        let run = with_clear(clear, c.expr(p.e, &root));
+        Some(PredPlan { run, frame: StateData::blank(c.nslots.max(1)), use_: Usage::default() })
+    };
     // An invariant is evaluated in a state only when those before it hold there
     // (`Checker::broken_invariant`). So where a later one refers to an earlier one, as
     // `Inv == TypeOK /\ ...` does after TypeOK, its plan takes that one for true instead of evaluating
     // it again. (A plan has no operator with an effect, and the tree-walker evaluates everything.)
     let mut held = vec![];
+    let mut invariants = vec![];
     for p in &model.invariants {
-        let mut seen = HashSet::new();
-        let mut c = Comp::new(cache_on, plan_id);
-        c.held = held.clone();
+        invariants.push(pred(p, &held));
         held.extend(named_def(p));
-        plan_id += 1;
-        let root = if impure(p.e, &mut seen) || level_of(p.e) > 1 { None } else { root_scope(&p.ctx, &mut c, &mut seen) };
-        let (root, clear) = match root {
-            Some(x) => x,
-            None => {
-                invariants.push(None);
-                continue;
-            }
-        };
-        let run = with_clear(clear, c.expr(p.e, &root));
-        invariants.push(Some(PredPlan { run, frame: StateData::blank(c.nslots.max(1)), use_: Usage::default() }));
     }
+    // (a constraint is evaluated in every generated state: no invariant is known to hold there)
+    let constraints = model.constraints.iter().map(|p| pred(p, &[])).collect();
     Plans {
         actions,
         invariants,
+        constraints,
         n: Counters::default(),
         blank: StateData::blank(model.vars.len()),
         cache: if with_cache { Some(RefCell::new(Table::new(cache_budget()))) } else { None },
@@ -3406,7 +3408,14 @@ impl Plans {
     }
     /// The value of invariant `i` in `s` (the evaluator's current state), or None for the tree-walker to decide.
     pub fn run_invariant(&self, ev: &Evaluator, i: usize, s: &StateData, nv: usize) -> Option<bool> {
-        let p = match &self.invariants[i] {
+        self.run_pred(&self.invariants[i], ev, s, nv)
+    }
+    /// The same for constraint `i`.
+    pub fn run_constraint(&self, ev: &Evaluator, i: usize, s: &StateData, nv: usize) -> Option<bool> {
+        self.run_pred(&self.constraints[i], ev, s, nv)
+    }
+    fn run_pred(&self, p: &Option<PredPlan>, ev: &Evaluator, s: &StateData, nv: usize) -> Option<bool> {
+        let p = match p {
             Some(p) if !p.use_.off.get() => p,
             _ => {
                 self.n.uncompiled.set(self.n.uncompiled.get() + 1);

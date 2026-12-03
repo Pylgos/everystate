@@ -23,6 +23,8 @@ Init == x \\in 0..1 /\\ y \\in 0..1
 Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y
         \\/ y < 3 /\\ y' = y + 1 /\\ x' = x`;
 const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
+// a process that logs where it started: strings, numbers and tuples in the state
+const LOG = "VARIABLES phase, n, log\nInit == phase = \"idle\" /\\ n = 0 /\\ log = <<>>\nStart == phase = \"idle\" /\\ n < 4 /\\ phase' = \"busy\" /\\ log' = <<phase, n>> /\\ UNCHANGED n\nStep == phase = \"busy\" /\\ phase' = (IF n = 3 THEN \"late\" ELSE \"idle\") /\\ n' = n + 1 /\\ UNCHANGED log\nReset == phase = \"late\" /\\ phase' = \"idle\" /\\ n' \\in 0..2 /\\ log' = <<>>\nNext == Start \\/ Step \\/ Reset";
 export const cases = [
   { name: 'issue18-cardinality-of-nested-filter', cfg: INV, tla: m('T', 'FiniteSets, Naturals', `Keys == {"p", "q"} \\X {"x", "y"}\nVARIABLE on\nInit == on = [k \\in Keys |-> FALSE]\nNext == \\E k \\in Keys : on' = [on EXCEPT ![k] = TRUE]\nOpen == {k \\in Keys : on[k]}\nInv == Cardinality({k \\in Open : k[1] = "p"}) <= 1`) },
   ...[['cross', '{k \\in {0} \\X {0} : b}'], ['tuple-pattern', '{<<x, y>> \\in {0} \\X {0} : b}'], ['subset', '{k \\in SUBSET {0} : b}'], ['fcnset', '{f \\in [{0} -> {0}] : b}'],
@@ -161,4 +163,20 @@ export const cases = [
   ...[['truncated-input', 'FromCBOR(<<130, 1>>) = <<1>>'], ['unknown-model-value', 'FromCBOR(<<216, 39, 97, 113>>) = 1'], ['duplicate-set-element', 'FromCBOR(<<217, 1, 2, 130, 1, 24, 1>>) = {1}'],
     ['float', 'FromCBOR(<<249, 0, 0>>) = 0'], ['infinite-set', 'ToCBOR(Nat) = <<>>'], ['missing-file', 'CBORDeserialize("no-such-file.cbor") = 0']]
     .map(([n, e]) => ({ name: 'issue53-cbor-' + n, cfg: '', tla: m('T', 'Naturals, CBOR', 'ASSUME ' + e) })),
+  // an invariant on a new state that was computed from values, not taken from the step cache: its strings and
+  // tuples get their ids before the memo of the invariant's conjuncts is asked; an interval never has an id
+  ...Object.entries({
+    holds: [LOG, '~(phase = "late" /\\ log = <<"idle", 3>> /\\ n = 5)'],
+    violated: [LOG, '~(phase = "idle" /\\ log = <<"idle", 2>> /\\ n = 3)'],
+    interval: ["VARIABLES phase, n, s\nInit == phase = \"a\" /\\ n = 0 /\\ s = 0..0\nUp == n < 4 /\\ n' = n + 1 /\\ s' = 0..n' /\\ phase' = (IF phase = \"a\" THEN \"b\" ELSE \"a\")\nFlip == phase' = (IF phase = \"a\" THEN \"b\" ELSE \"a\") /\\ UNCHANGED <<n, s>>\nNext == Up \\/ Flip", '~(phase = "a" /\\ s = 0..3)'],
+  }).map(([n, [spec, inv]]) => ({ name: 'invariant-of-a-state-found-on-values-' + n, cfg: INV, tla: m('T', 'Naturals', `${spec}\nInv == phase \\in {"idle", "busy", "late", "a", "b"} /\\ ${inv} /\\ (phase = "late" => n = 4)`) })),
+  // a CONSTRAINT is compiled like an invariant: it prunes initial states and successors alike, a state outside
+  // it is counted as generated only, and one it cannot be evaluated in is an error with the tree-walker's words
+  ...Object.entries({
+    prunes: ['Len(q) <= 2 /\\ n # 1', 'Len(q) <= 3'],
+    'of-a-definition-with-a-quantifier': ['Bounded', '\\A i \\in DOMAIN q : q[i] <= n + 1'],
+    'cannot-be-evaluated': ['(6 \\div (3 - Len(q))) > 0', 'TRUE'],
+    'reads-the-level': ['TLCGet("level") < 4 /\\ Len(q) <= 2', 'Len(q) <= 3'],
+  }).map(([n, [con, inv]]) => ({ name: 'constraint-' + n, cfg: 'INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n',
+    tla: m('T', 'Integers, Sequences, TLC', `VARIABLES q, n\nBounded == Len(q) <= 2 /\\ \\A i \\in DOMAIN q : q[i] < 2\nInit == q = <<>> /\\ n \\in 0..2\nPut == \\E v \\in 0..2 : q' = Append(q, v) /\\ UNCHANGED n\nGet == q # <<>> /\\ q' = Tail(q) /\\ n' = Head(q)\nNext == Put \\/ Get\nCon == ${con}\nInv == ${inv}`) })),
 ];

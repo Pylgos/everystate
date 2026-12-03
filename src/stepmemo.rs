@@ -95,6 +95,10 @@ impl StepMemo {
         }
         self.known(&[], row)
     }
+    /// (of a conjunct of an invariant) It reads a variable that `row` holds as a value, without an id.
+    pub(crate) fn reads_value(&self, row: &[Id]) -> bool {
+        self.nxt.iter().any(|&k| row[k as usize] >= NOT_INTERNED)
+    }
     /// `v` is the same in both states of the step, by the ids of what it reads.
     fn still(&self, cur: &[Id], row: &[Id]) -> bool {
         self.sub.iter().all(|&k| cur[k as usize] == row[k as usize] && cur[k as usize] < NOT_INTERNED)
