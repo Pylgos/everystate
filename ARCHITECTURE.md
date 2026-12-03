@@ -99,10 +99,10 @@ the string table and the settings as well as for the memory.
 | `src/stepmemo.rs` | Action properties and invariants in a search on ids: which variables a predicate reads (`Reads`), the conjuncts of an invariant, and the memo of the value combinations a predicate was found to hold for (`StepMemo`). See "The flat path". |
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
 | `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, graphs, ...), in Rust. Host access goes through `ev.host`. |
-| `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces. |
+| `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces, the recorded state graph (`Steps`). |
 | `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. |
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |
-| `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, and in the flat case the claim of new states by segment of the fingerprint set (`level_ids`). |
+| `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
 | `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`). |
 | `src/simulate.rs` | `-simulate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). |
@@ -340,7 +340,9 @@ traces are the same with any number of workers. There are two ways:
 
 - In general (`Par::level`), candidates come as bytes and the main thread merges them in state order,
   each chunk as soon as it and every chunk before it are whole, while the workers still run (the set has
-  one writer and many readers), the rest at the end of the level.
+  one writer and many readers), the rest at the end of the level. With a recorded graph the main thread
+  first turns the states of the levels before into rows of ids (`to_rows`, "Which states are kept"),
+  so that only the level being expanded is held as bytes.
 - In the flat case with the step cache on (`Par::level_ids`), states cross threads as one number per
   variable (`Dict`: a value gets a number the first time a thread sends it, and each worker keeps ids
   by number, `Nums`), and workers expand on ids. `Firsts`, a table of the level's new fingerprints with
@@ -373,6 +375,17 @@ So unless something else will read the states, the search does not keep them (`C
   store, and when the initial predicate, an action, a constraint or the VIEW may have an effect
   (`compile::may_have_effect`: Print, TLCSet, a file, a random choice), since taking a step again would
   repeat it.
+- **The states of a recorded graph** are all kept and read again in any order, so they are kept small:
+  as rows of value ids in `Checker::store` (`Checker::rows`), four bytes per variable, with every
+  distinct value once in the table of `hashcons`; `states` holds the placeholder for them and
+  `state_at` builds a state from its row. The search itself runs on values (`successors`), so one
+  worker makes the row when it finds a state. The parallel search finds states as bytes; they become
+  rows on the main thread in the order of their numbers (`Par::to_rows`): the levels before the
+  current one while the workers expand it, the states before a periodic check of the temporal
+  properties, all of them when the sequential search takes over and at the end. A composite value
+  met before is then known by its encoding, without decoding it (`RowMemo`; of a variable whose
+  values rarely recur only some are noted). The rows are those of the first `store.count()` states;
+  every state is a row whenever the sequential loop runs.
 - **What must agree.** Every place that numbers a new state calls `note_state` with the fingerprint the
   set was given, and `rebuild_trace` applies the tests the search applies before it stores a state
   (constraints, action constraints, then the fingerprint). `test/cli.test.ts` compares rebuilt traces
@@ -402,7 +415,9 @@ instead, and the result is the same: verdict, counts, depth, counterexample.
   on values, without interning them and without the step cache (whose keys are ids of interned
   values). Where the id search is what makes a model fast, a store is several times slower.
 - **What stays in memory.** The fingerprint set, `parent`, `act` and a placeholder per state (40 to 65 bytes
-  per state); the recorded graph, with temporal properties or `-dump`; a state with a value that has no encoding (an
+  per state); the recorded graph, with temporal properties or `-dump` (its steps, and under VIEW or
+  SYMMETRY the state every step leads to as a row of ids, the one case in which a check with a store
+  interns values); a state with a value that has no encoding (an
   operator, a lazy function, a set defined by a predicate), which is kept as it is.
 - **Failures.** The provider's first failure ends the search with "The state store failed: ..." and
   no trace, and nothing more is asked of it. A failure while a trace or a temporal property reads a
@@ -413,14 +428,27 @@ instead, and the result is the same: verdict, counts, depth, counterexample.
 
 ## Liveness checking
 
-With temporal properties the search records the state graph (`Checker::succ`, `succ_act`; with VIEW or
-SYMMETRY also the real successor states). `liveness.rs` turns the negation of "fairness implies the
+With temporal properties the search records the state graph (`Checker::steps`: for every expanded
+state the states its steps lead to and their actions, in flat arrays, eight bytes per step; with VIEW or
+SYMMETRY also the state each step really leads to, as a row of value ids). `liveness.rs` turns the negation of "fairness implies the
 properties" into a disjunction of branches, each a tableau formula plus possible-error models of `[]<>`
 and `<>[]` conditions, as TLC does. A check (`check_group`) builds the product of the state graph and the
 tableau, finds its strongly connected components (edges that break a `<>[]` condition are left out) and
 looks for one that fulfils every promise and every `[]<>` condition; the counterexample is a shortest
 path into the component and a cycle through the witnesses. Predicates, actions and `ENABLED` are
-evaluated on the states themselves and remembered per state and per edge.
+evaluated on the states themselves, which the checker keeps as rows of ids ("Which states are kept";
+`Liveness::state` builds the one asked for in a state it keeps and uses again, `Checker::state_into`),
+and remembered per state and per edge.
+
+What a check holds while it runs, beyond the states and the steps: its own copy of the graph without
+repeated steps and with the stuttering step (`e_to`, `e_act`: eight bytes per edge, kept with the
+predicates' values from one periodic check to the next, `Kept`), and for one branch at a time the
+product graph, which has several times the edges of the state graph: per node its state, particle
+and first edge, per edge the node it leads to and which edge of the state it comes from (`Adj`,
+`Places`: five bytes where a state has at most 256 edges), and the arrays of the component search.
+On a model of 1.27 million states and 6.5 million steps with six branches of three particles that is
+about 380 MB of the 580 MB allocated at the peak (670 MB resident); the product's edges are the
+largest part of it.
 
 When the check runs is TLC's `-lncheck` (`CheckOptions::lncheck`):
 
@@ -488,9 +516,15 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
 - **The value representation**: `codec.rs` serialises every variant (`T_*` tags); `stepcache::vsize` sizes
   them; `checker::permute` maps model values through them.
 - **Where a new state is kept**: `compute_init` and the loop of `Checker::search` push it as a row of
-  ids (`idmode`), to the state store (`ext`) or to `states`; `state_at` reads all three (and the
-  parallel search's bytes), and gives the placeholder for a state that was released ("Which states
-  are kept").
+  ids (`idmode`, and `rows` for a recorded graph), to the state store (`ext`) or to `states`;
+  `state_at` reads all three (and the parallel search's bytes), and gives the placeholder for a state
+  that was released ("Which states are kept"). With `rows` the parallel search must have made every
+  state a row (`Par::to_rows`) before the sequential loop expands or stores one: `Par::materialize`
+  does, wherever it hands a level back.
+- **The recorded graph** (`Steps`): `begin` is called once for every expanded state, in the order of the
+  state numbers, by the loop of `Checker::search` and by `par::merge_state`, and `push_real` once per
+  step when the real successor states are kept. `liveness::build_graph` and `eval_le` rely on it: with
+  real successor states the edges of a state are its recorded steps in their order, then stuttering.
 - **The statements of the state store** (`store::sql`) are listed in `test/store.test.ts`, which fails
   on any other statement.
 

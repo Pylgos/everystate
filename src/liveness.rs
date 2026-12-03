@@ -116,11 +116,12 @@ pub struct Liveness<'a, 'b> {
     e_start: Vec<u32>,
     e_to: Vec<u32>,
     e_act: Vec<i32>,
-    e_state: Option<Vec<Option<StateRef>>>,
     /// values of the state-level and the action-level atoms, by atom id, then by state or edge number:
     /// 0 = not evaluated, 1 = false, 2 = true; an atom never evaluated has an empty table
     state_cache: Vec<Vec<u8>>,
     edge_cache: Vec<Vec<u8>>,
+    /// the state last evaluated in, and the state last stepped to (`state`)
+    recent: [Option<(usize, StateRef)>; 2],
     groups: Option<Vec<Group>>,
     /// the temporal parts of the properties, in the order of `Model::live_props`
     props: Vec<L>,
@@ -139,9 +140,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
             e_start: vec![],
             e_to: vec![],
             e_act: vec![],
-            e_state: None,
             state_cache: vec![],
             edge_cache: vec![],
+            recent: [None, None],
             groups: None,
             props: vec![],
             tautology: false,
@@ -442,43 +443,34 @@ impl<'a, 'b> Liveness<'a, 'b> {
         self.s = s_count;
         let mut e_count = s_count - from;
         for i in from..s_count {
-            e_count += c.succ[i].len();
+            e_count += c.steps.of(i).len();
         }
-        let with_states = c.succ_state.is_some();
-        let mut e_state: Vec<Option<StateRef>> = self.e_state.take().unwrap_or_default();
+        // (with the real successor states kept, every recorded step is an edge, in the order of the
+        // steps: `eval_le` finds the state of an edge by its place)
+        let real = c.steps.keeps_real();
         self.e_start.truncate(from);
         self.e_start.reserve(s_count + 1 - from);
         self.e_to.reserve(e_count);
         self.e_act.reserve(e_count);
         for i in from..s_count {
             self.e_start.push(self.e_to.len() as u32);
-            let (su, sa) = (&c.succ[i], &c.succ_act[i]);
+            let (su, sa) = (c.steps.to(i), c.steps.act(i));
             let mut seen: Vec<u32> = Vec::with_capacity(su.len());
-            let real = c.succ_state.as_ref().map(|ss| &ss[i]);
             for j in 0..su.len() {
-                if real.is_none() && seen.contains(&su[j]) {
+                if !real && seen.contains(&su[j]) {
                     continue;
                 }
                 seen.push(su[j]);
-                if let Some(r) = real {
-                    e_state.push(Some(r[j].clone()));
-                }
                 self.e_to.push(su[j]);
                 self.e_act.push(sa[j] as i32);
             }
-            if !seen.contains(&(i as u32)) || real.is_some() {
+            if !seen.contains(&(i as u32)) || real {
                 // stuttering self-loop
-                if with_states {
-                    e_state.push(None);
-                }
                 self.e_to.push(i as u32);
                 self.e_act.push(-1);
             }
         }
         self.e_start.push(self.e_to.len() as u32);
-        if with_states {
-            self.e_state = Some(e_state);
-        }
         // what earlier checks evaluated stays valid: a state or an edge keeps its number
         let e_count = self.e_to.len();
         self.state_cache.resize(self.atoms.len(), vec![]);
@@ -516,6 +508,27 @@ impl<'a, 'b> Liveness<'a, 'b> {
         ev.n_assigned.set(0);
     }
 
+    /// State `s` as values: to evaluate in, or (`next`) to step to. The checker keeps the states as rows
+    /// of ids, so the last state of each kind is kept here: the predicates of a node and the actions of
+    /// its steps are evaluated one after the other in the same state, and what the evaluator has
+    /// computed for a state it knows again by the state it is handed. Another state is built in the
+    /// one kept, unless something still holds on to it (ours plus the evaluator's make two).
+    fn state(&mut self, s: usize, next: bool) -> StateRef {
+        let c = self.checker;
+        match &mut self.recent[next as usize] {
+            Some((i, st)) if *i == s => st.clone(),
+            Some((i, st)) if Rc::strong_count(st) <= 2 && c.state_into(s, st) => {
+                *i = s;
+                st.clone()
+            }
+            slot => {
+                let st = c.state_at(s);
+                *slot = Some((s, st.clone()));
+                st
+            }
+        }
+    }
+
     // Evaluate a non-temporal live expression at a state (and, for action level, along edge `e`).
     fn eval_le(&mut self, x: &LE, s: usize, e: i64) -> R<bool> {
         match x {
@@ -538,7 +551,6 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 Ok(false)
             }
             LE::Atom { id, lvl } => {
-                let c = self.checker;
                 if *lvl <= 1 {
                     if self.state_cache[*id].is_empty() {
                         self.state_cache[*id] = vec![0; self.s];
@@ -547,7 +559,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
-                    let v = self.eval_atom(*id, &c.state_at(s), None)?;
+                    let cur = self.state(s, false);
+                    let v = self.eval_atom(*id, &cur, None)?;
                     self.state_cache[*id][s] = if v { 2 } else { 1 };
                     return Ok(v);
                 }
@@ -562,11 +575,21 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 if hit != 0 {
                     return Ok(hit == 2);
                 }
-                let next = match self.e_state.as_ref().and_then(|es| es[e].clone()) {
-                    Some(t) => t,
-                    None => c.state_at(self.e_to[e] as usize),
+                // the state the step leads to: the real one where those are kept (the edges of `s` are
+                // then its recorded steps in their order, and the stuttering step last)
+                let c = self.checker;
+                let real = if c.steps.keeps_real() {
+                    let steps = c.steps.of(s);
+                    Some(steps.start + (e - self.e_start[s] as usize)).filter(|j| *j < steps.end).and_then(|j| c.steps.real(j))
+                } else {
+                    None
                 };
-                let v = self.eval_atom(*id, &c.state_at(s), Some(&next))?;
+                let next = match real {
+                    Some(t) => t,
+                    None => self.state(self.e_to[e] as usize, true),
+                };
+                let cur = self.state(s, false);
+                let v = self.eval_atom(*id, &cur, Some(&next))?;
                 self.edge_cache[*id][e] = if v { 2 } else { 1 };
                 Ok(v)
             }
@@ -887,7 +910,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let mut node_id: HashMap<u64, u32> = HashMap::new();
         let mut n_state: Vec<u32> = vec![];
         let mut n_part: Vec<u32> = vec![];
-        let mut adj = Adj::default();
+        let most = (0..s_count).map(|s| self.e_start[s + 1] - self.e_start[s]).max().unwrap_or(0);
+        let mut adj = Adj { start: vec![], to: vec![], place: Places::new(most) };
         let mut cons_cache: Vec<u8> = vec![0; s_count * p_count];
         macro_rules! cons {
             ($s:expr, $p:expr) => {{
@@ -950,7 +974,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     }
                     let id = get_node!(t, q);
                     adj.to.push(id);
-                    adj.edge.push(e);
+                    adj.place.push(e - self.e_start[s]);
                 }
             }
             n += 1;
@@ -958,6 +982,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
         adj.start.push(adj.to.len());
         drop(node_tab);
         drop(node_id);
+        drop(cons_cache);
         let n_count = n_state.len();
         // group PEMs by their EA constraints
         let mut by_ea: Vec<(String, Vec<usize>)> = vec![];
@@ -1055,7 +1080,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
 
     fn edge_ok(&mut self, ea: &[L], n_state: &[u32], adj: &Adj, n: usize, j: usize) -> R<bool> {
         for x in ea {
-            if !self.eval_le(x, n_state[n] as usize, adj.edge(n, j) as i64)? {
+            if !self.eval_le(x, n_state[n] as usize, adj.edge(n, j, n_state, &self.e_start) as i64)? {
                 return Ok(false);
             }
         }
@@ -1123,7 +1148,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     for j in 0..g.adj.len(nu) {
                         if g.comp[g.adj.to(nu, j) as usize] == g.cid
                             && self.edge_ok(g.ea, g.n_state, g.adj, nu, j)?
-                            && self.eval_le(x, g.n_state[nu] as usize, g.adj.edge(nu, j) as i64)?
+                            && self.eval_le(x, g.n_state[nu] as usize, g.adj.edge(nu, j, g.n_state, &self.e_start) as i64)?
                         {
                             found = Some((n, j as i64));
                             break 'find;
@@ -1170,7 +1195,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     }
                     if prev[w] == -2 {
                         prev[w] = -3 - f as i64;
-                        prev_e[w] = g.adj.edge(fu, j) as i64;
+                        prev_e[w] = g.adj.edge(fu, j, g.n_state, &self.e_start) as i64;
                         q.push(w as u32);
                     }
                 }
@@ -1209,7 +1234,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 }
                 if prev[w] == -2 {
                     prev[w] = n as i64;
-                    prev_e[w] = g.adj.edge(nu, j) as i64;
+                    prev_e[w] = g.adj.edge(nu, j, g.n_state, &self.e_start) as i64;
                     q.push(w as u32);
                 }
             }
@@ -1244,7 +1269,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             if te >= 0 {
                 let w = g.adj.to(cur as usize, te as usize);
                 cyc_nodes.push(w);
-                cyc_edges.push(g.adj.edge(cur as usize, te as usize));
+                cyc_edges.push(g.adj.edge(cur as usize, te as usize, g.n_state, &self.e_start));
                 cur = w;
             }
         }
@@ -1304,12 +1329,47 @@ impl<'a, 'b> Liveness<'a, 'b> {
 }
 
 /// The edges of the product graph: those of node `n` are `start[n]..start[n + 1]` in `to` (the node
-/// reached) and `edge` (the edge of the state graph it comes from).
-#[derive(Default)]
+/// reached) and `place` (the edge of the state graph it comes from, as its place among the edges of
+/// the node's state).
 struct Adj {
     start: Vec<usize>,
     to: Vec<u32>,
-    edge: Vec<u32>,
+    place: Places,
+}
+/// Small numbers, one per edge of the product graph (which has several times the edges of the state
+/// graph), in as few bytes each as the largest of them needs.
+enum Places {
+    B1(Vec<u8>),
+    B2(Vec<u16>),
+    B4(Vec<u32>),
+}
+impl Places {
+    /// For numbers below `most`.
+    fn new(most: u32) -> Places {
+        if most <= 1 << 8 {
+            Places::B1(vec![])
+        } else if most <= 1 << 16 {
+            Places::B2(vec![])
+        } else {
+            Places::B4(vec![])
+        }
+    }
+    #[inline]
+    fn push(&mut self, x: u32) {
+        match self {
+            Places::B1(v) => v.push(x as u8),
+            Places::B2(v) => v.push(x as u16),
+            Places::B4(v) => v.push(x),
+        }
+    }
+    #[inline]
+    fn get(&self, i: usize) -> u32 {
+        match self {
+            Places::B1(v) => v[i] as u32,
+            Places::B2(v) => v[i] as u32,
+            Places::B4(v) => v[i],
+        }
+    }
 }
 impl Adj {
     #[inline]
@@ -1320,9 +1380,11 @@ impl Adj {
     fn to(&self, n: usize, j: usize) -> u32 {
         self.to[self.start[n] + j]
     }
+    /// The edge of the state graph that edge `j` of node `n` comes from (`e_start`: where the edges of
+    /// each state start).
     #[inline]
-    fn edge(&self, n: usize, j: usize) -> u32 {
-        self.edge[self.start[n] + j]
+    fn edge(&self, n: usize, j: usize, n_state: &[u32], e_start: &[u32]) -> u32 {
+        e_start[n_state[n] as usize] + self.place.get(self.start[n] + j)
     }
 }
 
@@ -1512,10 +1574,10 @@ impl OnflyGroup {
         }
         while let Some((m, p)) = stack.pop() {
             let t = self.n_state[m as usize] as usize;
-            let steps = ck.succ[t].len();
+            let to = ck.steps.to(t);
             // the recorded steps of t, then the stuttering step
-            for k in 0..=steps {
-                let u = if k < steps { ck.succ[t][k] as usize } else { t };
+            for k in 0..=to.len() {
+                let u = if k < to.len() { to[k] as usize } else { t };
                 for j in 0..self.succ[p as usize].len() {
                     let q = self.succ[p as usize][j];
                     if !self.mark(u, q) {
@@ -1573,7 +1635,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
                 ids.reverse();
                 let mut steps: Vec<TraceStep> = vec![];
                 for (i, &s) in ids.iter().enumerate() {
-                    let action = if i == 0 { None } else { c.succ[ids[i - 1]].iter().position(|t| *t as usize == s).map(|j| c.succ_act[ids[i - 1]][j] as usize) };
+                    let action = if i == 0 { None } else { c.steps.to(ids[i - 1]).iter().position(|t| *t as usize == s).map(|j| c.steps.act(ids[i - 1])[j] as usize) };
                     steps.push(TraceStep { state: load(c, s), action, id: s as i64 });
                 }
                 let mut r = c.result("liveness");
@@ -1632,7 +1694,7 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     let lncheck = opts.lncheck;
     let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store });
     if need_live && (model.view.is_some() || model.symmetry.is_some()) {
-        checker.succ_state = Some(vec![]);
+        checker.steps.keep_real(model.vars.len());
     }
     let mut branches = 0;
     // The temporal formulas are normalised before the search starts (errors in them are reported first),
@@ -1737,7 +1799,6 @@ struct Kept {
     e_start: Vec<u32>,
     e_to: Vec<u32>,
     e_act: Vec<i32>,
-    e_state: Option<Vec<Option<StateRef>>>,
     state_cache: Vec<Vec<u8>>,
     edge_cache: Vec<Vec<u8>>,
 }
@@ -1825,7 +1886,6 @@ impl PreparedLiveness {
         live.e_start = k.e_start;
         live.e_to = k.e_to;
         live.e_act = k.e_act;
-        live.e_state = k.e_state;
         live.state_cache = k.state_cache;
         live.edge_cache = k.edge_cache;
         live.build_graph(limit);
@@ -1841,7 +1901,7 @@ impl PreparedLiveness {
         }
         self.atoms = live.atoms;
         self.atom_ids = live.atom_ids;
-        self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, e_state: live.e_state, state_cache: live.state_cache, edge_cache: live.edge_cache };
+        self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, state_cache: live.state_cache, edge_cache: live.edge_cache };
         found
     }
 }

@@ -44,11 +44,15 @@ impl StateData {
     }
     /// `refill` with the values of `row`, in the vector the state already has. Under the same condition.
     pub fn refill_from(&self, row: &[Value]) {
+        self.refill_with(|v| v.extend_from_slice(row));
+    }
+    /// `refill` in the vector the state already has, which `fill` gets empty. Under the same condition.
+    pub fn refill_with(&self, fill: impl FnOnce(&mut Vec<Value>)) {
         // SAFETY: single-threaded; the vector is taken out, so nothing is borrowed while its old values
-        // are dropped and the new ones cloned.
+        // are dropped and the new ones put in.
         let mut v = std::mem::take(unsafe { &mut *self.vals.get() });
         v.clear();
-        v.extend_from_slice(row);
+        fill(&mut v);
         unsafe { *self.vals.get() = v };
         self.id.set(next_state_id());
     }
