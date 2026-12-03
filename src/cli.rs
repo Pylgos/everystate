@@ -468,6 +468,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     // -store sqlite:FILE: the database the states are kept in; None = memory
     let mut store_file: Option<String> = None;
     let mut ignored: Vec<&str> = vec![];
+    crate::community::FP_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -564,6 +565,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             "-dfid" | "-recover" | "-inv" | "-invlevel" | "-postCondition" => {
                 ignored.push(a);
                 i += 1;
+            }
+            // the polynomial of TLC's fingerprints: only GraphViz!DotDiGraph shows them
+            "-fp" => {
+                i += 1;
+                if let Some(n) = argv.get(i).and_then(|s| s.parse::<usize>().ok()).filter(|n| *n <= 130) {
+                    crate::community::FP_INDEX.store(n, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             _ if arity1(a) => i += 1,
             // TLC options without an effect on the result here, and Java's own options from the stand-in
@@ -683,7 +691,8 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 2187,
                 0,
                 &format!(
-                    "Running breadth-first search Model-Checking with fp 0 and seed 0 with {} with 0MB heap and 0MB offheap memory (everystate {}, Rust, HashFPSet, MemStateQueue).",
+                    "Running breadth-first search Model-Checking with fp {} and seed 0 with {} with 0MB heap and 0MB offheap memory (everystate {}, Rust, HashFPSet, MemStateQueue).",
+                    crate::community::FP_INDEX.load(std::sync::atomic::Ordering::Relaxed),
                     if workers > 1 { format!("{} workers on {} cores", workers, cores()) } else { "1 worker on 1 cores".to_string() },
                     VERSION
                 ),

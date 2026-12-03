@@ -66,7 +66,8 @@ The engine is written for a process that runs one check and ends. Three things r
   `CHOOSE` can pick another element and the verdict can differ from that of a process of its own;
   `test/wasm.test.ts` has two specifications where it would.
 - **Some settings are process-wide**: `eval::CDOT`, `cli::TLC_2_19_NAMES` and `intern::ANY_TYPED` stay
-  set once they are set, and `eval::WORKERS` is that of the last run.
+  set once they are set, `eval::WORKERS` and `community::FP_INDEX` are those of the last run, and the
+  names of the model values made (`intern::MODEL_VALUES`, which `FromCBOR` looks a name up in) only grow.
 
 The command is one process per check. From JavaScript, every call gets a new WebAssembly instance
 (`wasm/everystate.mjs`, `instantiate`): its own memory and tables, all gone when the instance is
@@ -99,7 +100,7 @@ the string table and the settings as well as for the memory.
 | `src/stepcache.rs` | The step cache: its set-associative table of templates and leaves keyed on value ids, the entry format (successors as ids, or as changes with their words), and the memos of changes applied (`Applied`, `Words`, `Located`). |
 | `src/stepmemo.rs` | Action properties and invariants in a search on ids: which variables a predicate reads (`Reads`), the conjuncts of an invariant, and the memo of the value combinations a predicate was found to hold for (`StepMemo`). See "The flat path". |
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
-| `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, graphs, ...), in Rust. Host access goes through `ev.host`. |
+| `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, CBOR, SVG, GraphViz, graphs, ...), in Rust, with TLC's FP64 fingerprint of a value for `DotDiGraph` (`Fp64`; the polynomial is that of `-fp`, `FP_INDEX`). Host access goes through `ev.host`. |
 | `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces, the recorded state graph (`Steps`). |
 | `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. |
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |

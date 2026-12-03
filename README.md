@@ -33,7 +33,8 @@ Find race conditions, deadlocks and lost updates in your design before they reac
 - Parallel search (`-workers N`) with results identical to one worker.
 - States in memory, or in a SQLite database (`-store sqlite:FILE`; from JavaScript, a Durable Object's storage).
 - A PlusCal translator (`everystate pcal`) with the Java translator's output, byte for byte.
-- The standard and community modules are built in.
+- The standard and community modules are built in, with the operators TLC implements in Java (Json, CSV,
+  IOUtils, CBOR, SVG, GraphViz and the rest; CONFORMANCE.md lists the one exception).
 - One native binary, or WebAssembly for Node, Bun and workers.
 
 ## Install

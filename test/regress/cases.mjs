@@ -154,4 +154,11 @@ export const cases = [
   // here one place reads records that have the field first, second and third
   ...[['holds', 9], ['fails', 8]].map(([n, k]) => ({ name: 'issue41-field-at-different-places-' + n, cfg: INV,
     tla: m('T', 'Naturals', `VARIABLE s\nRecs == {[a |-> 0, b |-> 0, v |-> 3], [a |-> 0, v |-> 2], [v |-> 1], [v |-> 4, z |-> 0]}\nInit == s = [v |-> 1]\nNext == s.v < 5 /\\ s' \\in Recs\nInv == s.v + s.v < ${k}`) })),
+  // issue 52: GraphViz!DotDiGraph was the TRUE of its TLA+ definition. The strings are TLC's with -fp 0 (see the module)
+  { name: 'issue52-dot-digraph', file: 'Issue52.tla' },
+  // issue 53: the CBOR module, bytes and values as TLC gives them, through a file too; and input TLC refuses
+  { name: 'issue53-cbor', file: 'Issue53.tla' },
+  ...[['truncated-input', 'FromCBOR(<<130, 1>>) = <<1>>'], ['unknown-model-value', 'FromCBOR(<<216, 39, 97, 113>>) = 1'], ['duplicate-set-element', 'FromCBOR(<<217, 1, 2, 130, 1, 24, 1>>) = {1}'],
+    ['float', 'FromCBOR(<<249, 0, 0>>) = 0'], ['infinite-set', 'ToCBOR(Nat) = <<>>'], ['missing-file', 'CBORDeserialize("no-such-file.cbor") = 0']]
+    .map(([n, e]) => ({ name: 'issue53-cbor-' + n, cfg: '', tla: m('T', 'Naturals, CBOR', 'ASSUME ' + e) })),
 ];
