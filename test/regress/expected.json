@@ -653,5 +653,810 @@
   "exit": 0,
   "generated": 11,
   "distinct": 10
+ },
+ "eval-error-init-tuple": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-function": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-head": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-assert": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-overflow": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-value-tuple": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-value-function": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-value-head": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-value-assert": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-init-value-overflow": {
+  "exit": 75,
+  "generated": 2,
+  "distinct": 2
+ },
+ "eval-error-next-tuple": {
+  "exit": 75,
+  "generated": 10,
+  "distinct": 6
+ },
+ "eval-error-next-function": {
+  "exit": 75,
+  "generated": 10,
+  "distinct": 6
+ },
+ "eval-error-next-head": {
+  "exit": 255,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-next-assert": {
+  "exit": 14,
+  "generated": 10,
+  "distinct": 6
+ },
+ "eval-error-next-overflow": {
+  "exit": 255,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-next-primed-tuple": {
+  "exit": 75,
+  "generated": 6,
+  "distinct": 4
+ },
+ "eval-error-next-primed-function": {
+  "exit": 75,
+  "generated": 6,
+  "distinct": 4
+ },
+ "eval-error-next-primed-head": {
+  "exit": 255,
+  "generated": 6,
+  "distinct": 4
+ },
+ "eval-error-next-primed-assert": {
+  "exit": 14,
+  "generated": 6,
+  "distinct": 4
+ },
+ "eval-error-next-primed-overflow": {
+  "exit": 255,
+  "generated": 6,
+  "distinct": 4
+ },
+ "eval-error-next-second-action-tuple": {
+  "exit": 75,
+  "generated": 16,
+  "distinct": 8
+ },
+ "eval-error-next-second-action-function": {
+  "exit": 75,
+  "generated": 16,
+  "distinct": 8
+ },
+ "eval-error-next-second-action-head": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 4
+ },
+ "eval-error-next-second-action-assert": {
+  "exit": 14,
+  "generated": 16,
+  "distinct": 8
+ },
+ "eval-error-next-second-action-overflow": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 4
+ },
+ "eval-error-next-second-action-after-violation-tuple": {
+  "exit": 12,
+  "generated": 15,
+  "distinct": 7
+ },
+ "eval-error-next-second-action-after-violation-function": {
+  "exit": 12,
+  "generated": 15,
+  "distinct": 7
+ },
+ "eval-error-next-second-action-after-violation-head": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 4
+ },
+ "eval-error-next-second-action-after-violation-assert": {
+  "exit": 12,
+  "generated": 15,
+  "distinct": 7
+ },
+ "eval-error-next-second-action-after-violation-overflow": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 4
+ },
+ "eval-error-next-deadlock-tuple": {
+  "exit": 11,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-next-deadlock-function": {
+  "exit": 11,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-next-deadlock-head": {
+  "exit": 255,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-next-deadlock-assert": {
+  "exit": 11,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-next-deadlock-overflow": {
+  "exit": 255,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-invariant-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-invariant-one-successor-tuple": {
+  "exit": 76,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-invariant-one-successor-function": {
+  "exit": 76,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-invariant-one-successor-head": {
+  "exit": 76,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-invariant-one-successor-assert": {
+  "exit": 76,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-invariant-one-successor-overflow": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-invariant-two-states-tuple": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-invariant-two-states-function": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-invariant-two-states-head": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-invariant-two-states-assert": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-invariant-two-states-overflow": {
+  "exit": 255,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-invariant-then-violation-tuple": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 5
+ },
+ "eval-error-invariant-then-violation-function": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 5
+ },
+ "eval-error-invariant-then-violation-head": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 5
+ },
+ "eval-error-invariant-then-violation-assert": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 5
+ },
+ "eval-error-invariant-then-violation-overflow": {
+  "exit": 255,
+  "generated": 4,
+  "distinct": 4
+ },
+ "eval-error-invariant-second-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-second-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-second-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-second-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-invariant-second-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-invariant-initial-state-function": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-invariant-initial-state-head": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-invariant-initial-state-assert": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-invariant-out-of-model-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-invariant-out-of-model-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-invariant-out-of-model-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-invariant-out-of-model-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-invariant-out-of-model-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-constraint-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-constraint-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-constraint-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-constraint-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-constraint-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-constraint-initial-state-function": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-constraint-initial-state-head": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-constraint-initial-state-assert": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-action-constraint-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-action-constraint-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-action-constraint-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-action-constraint-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-action-constraint-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-action-property-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-action-property-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-action-property-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-action-property-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-action-property-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-action-property-one-successor-tuple": {
+  "exit": 75,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-action-property-one-successor-function": {
+  "exit": 75,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-action-property-one-successor-head": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-action-property-one-successor-assert": {
+  "exit": 14,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-action-property-one-successor-overflow": {
+  "exit": 255,
+  "generated": 5,
+  "distinct": 5
+ },
+ "eval-error-action-property-seen-state-tuple": {
+  "exit": 75,
+  "generated": 15,
+  "distinct": 8
+ },
+ "eval-error-action-property-seen-state-function": {
+  "exit": 75,
+  "generated": 15,
+  "distinct": 8
+ },
+ "eval-error-action-property-seen-state-head": {
+  "exit": 255,
+  "generated": 15,
+  "distinct": 8
+ },
+ "eval-error-action-property-seen-state-assert": {
+  "exit": 14,
+  "generated": 15,
+  "distinct": 8
+ },
+ "eval-error-action-property-seen-state-overflow": {
+  "exit": 255,
+  "generated": 15,
+  "distinct": 8
+ },
+ "eval-error-view-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-view-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-view-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-view-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-view-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 4
+ },
+ "eval-error-view-initial-state-tuple": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-view-initial-state-function": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-view-initial-state-head": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-view-initial-state-assert": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "eval-error-assume-tuple": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-assume-function": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-assume-head": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-assume-assert": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-assume-overflow": {
+  "exit": 255,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-postcondition-tuple": {
+  "exit": 10,
+  "generated": 18,
+  "distinct": 8
+ },
+ "eval-error-postcondition-function": {
+  "exit": 10,
+  "generated": 18,
+  "distinct": 8
+ },
+ "eval-error-postcondition-head": {
+  "exit": 10,
+  "generated": 18,
+  "distinct": 8
+ },
+ "eval-error-postcondition-assert": {
+  "exit": 10,
+  "generated": 18,
+  "distinct": 8
+ },
+ "eval-error-postcondition-overflow": {
+  "exit": 255,
+  "generated": 18,
+  "distinct": 8
+ },
+ "eval-error-property-initial-state-function": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-property-initial-state-head": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-property-initial-state-assert": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 3
+ },
+ "eval-error-property-always-tuple": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-property-always-function": {
+  "exit": 75,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-property-always-head": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-property-always-assert": {
+  "exit": 14,
+  "generated": 7,
+  "distinct": 6
+ },
+ "eval-error-property-always-overflow": {
+  "exit": 255,
+  "generated": 7,
+  "distinct": 5
+ },
+ "eval-error-property-eventually-tuple": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-eventually-function": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-eventually-head": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-eventually-assert": {
+  "exit": 14,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-eventually-overflow": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-eventually-always-tuple": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-property-eventually-always-function": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-property-eventually-always-head": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-property-eventually-always-assert": {
+  "exit": 14,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-property-eventually-always-overflow": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-property-leads-to-tuple": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-leads-to-function": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-leads-to-head": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-leads-to-assert": {
+  "exit": 14,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-leads-to-overflow": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-property-eventually-step-tuple": {
+  "exit": 255,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-property-eventually-step-function": {
+  "exit": 255,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-property-eventually-step-head": {
+  "exit": 255,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-property-eventually-step-assert": {
+  "exit": 255,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-property-eventually-step-overflow": {
+  "exit": 255,
+  "generated": null,
+  "distinct": null
+ },
+ "eval-error-fairness-weak-tuple": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-fairness-weak-function": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-fairness-weak-head": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-fairness-weak-assert": {
+  "exit": 14,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-fairness-weak-overflow": {
+  "exit": 255,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-fairness-strong-tuple": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-fairness-strong-function": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-fairness-strong-head": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-fairness-strong-assert": {
+  "exit": 14,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-fairness-strong-overflow": {
+  "exit": 255,
+  "generated": 8,
+  "distinct": 6
+ },
+ "eval-error-java-method-tlcget": {
+  "exit": 75,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-java-method-random-element": {
+  "exit": 75,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-java-method-is-finite-set": {
+  "exit": 75,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-java-method-max": {
+  "exit": 75,
+  "generated": 12,
+  "distinct": 8
+ },
+ "eval-error-java-method-not": {
+  "exit": 75,
+  "generated": 12,
+  "distinct": 8
+ },
+ "incomplete-successor-second-action": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 3
+ },
+ "incomplete-successor-first-action": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
+ },
+ "incomplete-successor-one-action": {
+  "exit": 75,
+  "generated": 3,
+  "distinct": 2
  }
 }

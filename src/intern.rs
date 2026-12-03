@@ -344,3 +344,21 @@ pub fn err<T>(kind: &'static str, msg: String) -> R<T> {
 pub fn eval_err<T>(msg: String) -> R<T> {
     err("eval", msg)
 }
+/// An error of an operator of a standard or community module. In TLC these are EvalExceptions with an
+/// error code of their own, and every other evaluation error is a general one: the two are reported
+/// differently and end the run with different exit statuses (`Checker::failed`).
+pub fn module_err<T>(msg: String) -> R<T> {
+    err("module", msg)
+}
+/// The error of a module's operator as a general one: where TLC's Java method for the operator fails
+/// with an exception that is not the module's own, whatever our text for it says.
+pub fn general<T>(r: R<T>) -> R<T> {
+    r.map_err(|mut e| {
+        if let Fail::Tla(t) = &mut *e {
+            if t.kind == "module" {
+                t.kind = "eval";
+            }
+        }
+        e
+    })
+}

@@ -1383,7 +1383,9 @@ impl Evaluator {
         self.call_depth.set(cd);
         if cd > 6000 {
             self.call_depth.set(0);
-            return self.fail(format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name), n);
+            // (kind "deep": where TLC's stack overflows, `Checker::failed`)
+            let msg = format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name);
+            return Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "deep" })));
         }
         if cd & 63 == 0 {
             check_stack()?;

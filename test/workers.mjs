@@ -28,7 +28,7 @@ const cases = [
   ['many-init', [...S, 'INIT ManyInit', 'NEXT Next', 'INVARIANT TypeOK', 'CONSTRAINT Cons'], 0, ''],
   ['bad-init', [...S, 'INIT BadInit', 'NEXT Next', 'INVARIANT InitInv'], 12, ''],
   ['deadlock', [...S, 'INIT Init', 'NEXT DeadNext'], 11, ''],
-  ['error', [...S, 'INIT Init', 'NEXT ErrNext', 'INVARIANT TypeOK'], 255, ''],
+  ['error', [...S, 'INIT Init', 'NEXT ErrNext', 'INVARIANT TypeOK'], 14, ''],
   ['incomplete', [...S, 'INIT Init', 'NEXT PartNext', 'CHECK_DEADLOCK FALSE'], 75, ''],
   ['action-property', [...S, 'INIT Init', 'NEXT Next', 'PROPERTY ActProp'], 13, ''],
   ['level', [...S, 'INIT Init', 'NEXT LevelNext', 'INVARIANT TypeOK LevelInv'], 12, ''],

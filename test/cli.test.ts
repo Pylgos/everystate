@@ -454,7 +454,7 @@ test('recursive operators: the depth limit and what the step cache keeps', async
     }
     if (name === 'Deep') assert.equal(tree.status, 0, tree.stdout);
     if (name === 'Loop') {
-      assert.equal(tree.status, 76);
+      assert.equal(tree.status, 255); // (TLC's status for its StackOverflowError)
       assert.match(tree.stdout, /Evaluation of Loop exceeded the maximum recursion depth; the definition is probably non-terminating\./);
     }
   }
@@ -817,5 +817,38 @@ test('CBOR refuses what TLC refuses, in its words', async () => {
     const r = await assume('CBOR', expr);
     assert.equal(r.status, 10, expr);
     assert.ok(r.stdout.includes(`of module T failed.\n${message}\n`), expr + '\n' + r.stdout);
+  }
+});
+
+// An evaluation error ends the search as TLC's ends: the states found before it are counted, with those TLC
+// finds when it goes over the successors of the state once more, and the behaviour printed is the one TLC
+// prints. The values are TLC's (the specifications: test/regress/cases.mjs, which has the exit statuses).
+test('an evaluation error leaves the counts, the depth and the behaviour of TLC', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const { cases } = await import('./regress/cases.mjs');
+  for (const [name, counts, depth, states, text] of [
+    ['constraint-tuple', '7 states generated, 4 distinct states found, 1 states left on queue.', 2, 3, ''],
+    ['invariant-function', '7 states generated, 6 distinct states found, 1 states left on queue.', 3, 3, 'Error: Evaluating invariant Inv failed.\nIn applying the function\n'],
+    ['action-property-function', '7 states generated, 5 distinct states found, 1 states left on queue.', 3, 3, ''],
+    // (TLC cannot print the state whose view it could not compute)
+    ['view-function', '7 states generated, 4 distinct states found, 1 states left on queue.', 2, 2, ''],
+    ['next-second-action-assert', '16 states generated, 8 distinct states found, 3 states left on queue.', 4, 3, 'Error: The first argument of Assert evaluated to FALSE; the second argument was:\n"boom"\n'],
+    ['invariant-initial-state-function', '3 states generated, 3 distinct states found, 3 states left on queue.', 1, 0, 'which is not in its domain.\n\nWhile working on the initial state:\n/\\ x = 0\n/\\ y = 2\n'],
+    // (TLC's Java method for TLCGet fails with an exception of its own kind: a general error, in the wrapper)
+    ['java-method-tlcget', '12 states generated, 8 distinct states found, 3 states left on queue.', 4, 3, 'Error: TLC threw an unexpected exception.\n'],
+    ['property-always-head', '7 states generated, 6 distinct states found, 1 states left on queue.', 3, 3, 'Error: Evaluating invariant TP failed.\nAttempted to apply Head to the empty sequence.\n'],
+  ] as [string, string, number, number, string][]) {
+    const c = (cases as { name: string; tla: string; cfg: string }[]).find(c => c.name === 'eval-error-' + name)!;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-evalerr-'));
+    fs.writeFileSync(path.join(dir, 'M.tla'), c.tla);
+    fs.writeFileSync(path.join(dir, 'M.cfg'), c.cfg);
+    for (const [workers, env] of [['1', {}], ['4', { EVERYSTATE_PAR_MIN: '1' }]] as [string, Record<string, string>][]) {
+      const r = spawnSync(bin, ['-workers', workers, 'M.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+      const label = `${name}, ${workers} workers\n${r.stdout}`;
+      assert.ok(r.stdout.includes(`\n${counts}\nThe depth of the complete state graph search is ${depth}.\n`), label);
+      assert.equal((r.stdout.match(/^State \d+:/gm) ?? []).length, states, label);
+      assert.ok(r.stdout.includes(text), label);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

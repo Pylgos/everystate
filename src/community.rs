@@ -13,7 +13,7 @@ pub type Ov = (&'static str, &'static str, u32, bool, NativeFn);
 
 const ORD: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
 fn fail<T>(msg: String) -> R<T> {
-    eval_err(msg)
+    module_err(msg)
 }
 fn arg_err<T>(i: usize, op: &str, what: &str, v: &Value) -> R<T> {
     fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, fmt(v)))
@@ -82,7 +82,7 @@ fn host_write(r: Result<(), String>) -> R<()> {
 }
 /// A failure of one of TLC's Java overrides, as TLC reports it.
 fn java_err<T>(method: &str, e: &str) -> R<T> {
-    fail(format!("Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{}", method, e))
+    eval_err(format!("Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{}", method, e))
 }
 /// What Java's NoSuchFileException says of a file in a directory that is not there: the path alone.
 fn no_such_file(e: &str) -> Option<&str> {
@@ -318,7 +318,7 @@ fn json_str(s: &str, o: &mut String) {
     o.push('"');
 }
 fn json_unsupported<T>(v: &Value) -> R<T> {
-    fail(format!("Cannot convert value: unsupported value type ({})", fmt(v)))
+    eval_err(format!("Cannot convert value: unsupported value type ({})", fmt(v)))
 }
 fn json_arr(ev: &Evaluator, xs: &[Value], o: &mut String) -> R<()> {
     o.push('[');
@@ -777,13 +777,13 @@ fn encode_value(ev: &Evaluator, v: &Value) -> R<Vec<u8>> {
                         w(ev, out, x)?;
                     }
                 }
-                _ => return fail(format!("IOSerialize cannot serialize the value:\n{}", fmt(x))),
+                _ => return eval_err(format!("IOSerialize cannot serialize the value:\n{}", fmt(x))),
             },
             Value::LazyFcn(lf) => match lf.force(ev)? {
-                Value::LazyFcn(_) => return fail(format!("IOSerialize cannot serialize the value:\n{}", fmt(x))),
+                Value::LazyFcn(_) => return eval_err(format!("IOSerialize cannot serialize the value:\n{}", fmt(x))),
                 f => w(ev, out, &f)?,
             },
-            _ => return fail(format!("IOSerialize cannot serialize the value:\n{}", fmt(x))),
+            _ => return eval_err(format!("IOSerialize cannot serialize the value:\n{}", fmt(x))),
         }
         Ok(())
     }
@@ -799,7 +799,7 @@ struct Dec<'a> {
 impl Dec<'_> {
     fn need(&self, n: usize) -> R<()> {
         if self.p + n > self.b.len() {
-            return fail("IODeserialize: unexpected end of file.".into());
+            return eval_err("IODeserialize: unexpected end of file.".into());
         }
         Ok(())
     }
@@ -840,7 +840,7 @@ impl Dec<'_> {
     fn handle(&self, idx: i64) -> R<Value> {
         match self.handles.get(idx.max(0) as usize) {
             Some(Some(v)) if idx >= 0 => Ok(v.clone()),
-            _ => fail("IODeserialize: dangling back reference.".into()),
+            _ => eval_err("IODeserialize: dangling back reference.".into()),
         }
     }
     fn r(&mut self) -> R<Value> {
@@ -861,7 +861,7 @@ impl Dec<'_> {
                 let idx = self.nat()?;
                 self.handle(idx)
             }
-            K_MODEL => fail("IODeserialize: model values cannot be deserialized.".into()),
+            K_MODEL => eval_err("IODeserialize: model values cannot be deserialized.".into()),
             K_TUPLE => {
                 self.handles.push(None);
                 let h = self.handles.len() - 1;
@@ -931,7 +931,7 @@ impl Dec<'_> {
                 self.handles[h] = Some(v.clone());
                 Ok(v)
             }
-            _ => fail(format!("ValueInputStream: Can not unpickle a value of kind {}", kind)),
+            _ => eval_err(format!("ValueInputStream: Can not unpickle a value of kind {}", kind)),
         }
     }
 }
@@ -1047,15 +1047,15 @@ fn svg_elem(ev: &Evaluator, elem: &Value) -> R<Value> {
     let elem = unlazy(ev, elem)?;
     let r = match &elem {
         Value::Record(r) => r,
-        v => return fail(format!("An SVG element must be a record. Value given is:\n{}", fmt(v))),
+        v => return eval_err(format!("An SVG element must be a record. Value given is:\n{}", fmt(v))),
     };
     let field = |f: &str| match r.get(str_id(f)) {
         Some(v) => unlazy(ev, v),
-        None => fail(format!("An SVG element must have the field {}:\n{}", f, fmt(&elem))),
+        None => eval_err(format!("An SVG element must have the field {}:\n{}", f, fmt(&elem))),
     };
     let text = |f: &str| match field(f)? {
         Value::Str(s) => Ok(str_of(s)),
-        v => fail(format!("The field {} of an SVG element must be a string, but it is:\n{}", f, fmt(&v))),
+        v => eval_err(format!("The field {} of an SVG element must be a string, but it is:\n{}", f, fmt(&v))),
     };
     let name = text("name")?;
     let mut o = format!("<{}", name);
@@ -1064,19 +1064,19 @@ fn svg_elem(ev: &Evaluator, elem: &Value) -> R<Value> {
             for (n, v) in attrs.names.iter().zip(&attrs.vals) {
                 match v {
                     Value::Str(s) => o += &format!(" {}='{}'", str_of(*n).replace('_', "-"), str_of(*s)),
-                    v => return fail(format!("The attribute {} of an SVG element must be a string, but it is:\n{}", str_of(*n), fmt(v))),
+                    v => return eval_err(format!("The attribute {} of an SVG element must be a string, but it is:\n{}", str_of(*n), fmt(v))),
                 }
             }
         }
         Value::Tuple(t) if t.is_empty() => {}
-        v => return fail(format!("Was unable to convert element to a record: {}", fmt(&v))),
+        v => return eval_err(format!("Was unable to convert element to a record: {}", fmt(&v))),
     }
     o.push('>');
     let children = match field("children")? {
         Value::Tuple(t) => t.e.clone(),
         Value::Record(c) => c.vals.clone(),
         Value::Fcn(f) => f.vals.clone(),
-        v => return fail(format!("Was unable to convert element to a tuple or (function) record: {}", fmt(&v))),
+        v => return eval_err(format!("Was unable to convert element to a tuple or (function) record: {}", fmt(&v))),
     };
     let mut inner = String::new();
     for c in &children {
@@ -1184,12 +1184,12 @@ impl Fp64 {
                 Ok(fp)
             }
             Value::LazyFcn(lf) => match lf.force(ev)? {
-                Value::LazyFcn(_) => fail(format!("DotDiGraph cannot compute TLC's fingerprint of the value:\n{}", fmt(v))),
+                Value::LazyFcn(_) => eval_err(format!("DotDiGraph cannot compute TLC's fingerprint of the value:\n{}", fmt(v))),
                 f => self.value(ev, fp, &f),
             },
             // TLC's fingerprint of a model value is the number its name has in the JVM's table of strings
-            Value::Model(_) => fail(format!("DotDiGraph cannot compute TLC's fingerprint of the model value {}: it depends on TLC's internal numbering of names.", fmt(v))),
-            _ => fail(format!("DotDiGraph cannot compute TLC's fingerprint of the value:\n{}", fmt(v))),
+            Value::Model(_) => eval_err(format!("DotDiGraph cannot compute TLC's fingerprint of the model value {}: it depends on TLC's internal numbering of names.", fmt(v))),
+            _ => eval_err(format!("DotDiGraph cannot compute TLC's fingerprint of the value:\n{}", fmt(v))),
         }
     }
 }
@@ -1200,10 +1200,10 @@ fn dot_digraph(ev: &Evaluator, a: &[Value]) -> R<Value> {
     let field = |f: &str| match &g {
         Value::Record(r) => match r.get(str_id(f)) {
             Some(Value::Set(s)) if s.enumerable() => Ok(s.clone()),
-            Some(v) => fail(format!("The field {} of the graph given to DotDiGraph must be a finite set, but it is:\n{}", f, fmt(v))),
-            None => fail(format!("The graph given to DotDiGraph must have the field {}:\n{}", f, fmt(&g))),
+            Some(v) => eval_err(format!("The field {} of the graph given to DotDiGraph must be a finite set, but it is:\n{}", f, fmt(v))),
+            None => eval_err(format!("The graph given to DotDiGraph must have the field {}:\n{}", f, fmt(&g))),
         },
-        _ => fail(format!("An DiGraph must be a record. Value given is:\n{}", fmt(&g))),
+        _ => eval_err(format!("An DiGraph must be a record. Value given is:\n{}", fmt(&g))),
     };
     let (nodes, edges) = (field("node")?, field("edge")?);
     let poly = FP_POLYS[FP_INDEX.load(std::sync::atomic::Ordering::Relaxed)];
@@ -1216,7 +1216,7 @@ fn dot_digraph(ev: &Evaluator, a: &[Value]) -> R<Value> {
     for e in edges.elems()? {
         match e {
             Value::Tuple(t) if t.len() >= 2 => o += &format!("{}->{}[label={}];", id(&t[0])?, id(&t[1])?, fmt(&ev.apply_op(&a[2], &[e.clone()])?)),
-            _ => return fail(format!("An edge of the graph given to DotDiGraph must be a tuple of at least two elements, but it is:\n{}", fmt(e))),
+            _ => return eval_err(format!("An edge of the graph given to DotDiGraph must be a tuple of at least two elements, but it is:\n{}", fmt(e))),
         }
     }
     o.push('}');
@@ -1687,7 +1687,7 @@ pub fn overrides() -> Vec<Ov> {
                 Some(i) => mk_str(&format!("{}{}{}", &t[..i], r, &t[i + s.len()..])),
             });
         }
-        let (rs, ss, ts) = (seq(&a[0], "ReplaceFirstSubSeq", 0)?, seq(&a[1], "ReplaceFirstSubSeq", 1)?, seq(&a[2], "ReplaceFirstSubSeq", 2)?);
+        let (rs, ss, ts) = (general(seq(&a[0], "ReplaceFirstSubSeq", 0))?, general(seq(&a[1], "ReplaceFirstSubSeq", 1))?, general(seq(&a[2], "ReplaceFirstSubSeq", 2))?);
         match sub_seq_index(ss, ts, 0)? {
             None => Ok(a[2].clone()),
             Some(i) => {
@@ -1708,7 +1708,7 @@ pub fn overrides() -> Vec<Ov> {
             }
             return Ok(mk_str(&t.replace(&*s, &r)));
         }
-        let (rs, ss, ts) = (seq(&a[0], "ReplaceAllSubSeqs", 0)?, seq(&a[1], "ReplaceAllSubSeqs", 1)?, seq(&a[2], "ReplaceAllSubSeqs", 2)?);
+        let (rs, ss, ts) = (general(seq(&a[0], "ReplaceAllSubSeqs", 0))?, general(seq(&a[1], "ReplaceAllSubSeqs", 1))?, general(seq(&a[2], "ReplaceAllSubSeqs", 2))?);
         if val_eq(&a[1], &a[2])? {
             return Ok(a[0].clone());
         }
@@ -1767,13 +1767,13 @@ pub fn overrides() -> Vec<Ov> {
     }));
     // Flips only the bits below the highest set bit (the TLA+ definition has no word size to work with).
     v.push(("Bitwise", "Not", 0, false, |_, a| {
-        let x = int(&a[0], "Not", 0)? as i32;
+        let x = general(int(&a[0], "Not", 0))? as i32;
         let sh = (x.leading_zeros() as i32 - 1) & 31; // JS shift counts are taken modulo 32
         Ok(Value::Int((!x & (2147483647i32 >> sh)) as i64))
     }));
     v.push(("Bitwise", "shiftR", 0, false, |_, a| {
-        let x = int(&a[0], "shiftR", 0)? as i32 as u32;
-        let n = (int(&a[1], "shiftR", 1)? as u32) & 31;
+        let x = general(int(&a[0], "shiftR", 0))? as i32 as u32;
+        let n = (general(int(&a[1], "shiftR", 1))? as u32) & 31;
         Ok(Value::Int((x >> n) as i32 as i64))
     }));
     v.push(("DyadicRationals", "Reduce", 0, false, |_, a| {
@@ -1824,22 +1824,22 @@ pub fn overrides() -> Vec<Ov> {
         }
         let alpha: f64 = alpha_s.trim().parse().unwrap_or(f64::NAN);
         if !(alpha > 0.0 && alpha <= 0.5) {
-            return fail(format!("out of bounds significance level ({}), must be between 0 and 0.5", alpha_s));
+            return eval_err(format!("out of bounds significance level ({}), must be between 0 and 0.5", alpha_s));
         }
         if exp.len() < 2 {
-            return fail(format!("{} is smaller than the minimum (2)", exp.len()));
+            return eval_err(format!("{} is smaller than the minimum (2)", exp.len()));
         }
         if exp.len() != act.len() {
-            return fail(format!("{} != {}", exp.len(), act.len()));
+            return eval_err(format!("{} != {}", exp.len(), act.len()));
         }
         for e in &exp {
             if *e <= 0.0 {
-                return fail(format!("element is not strictly positive: {}", e));
+                return eval_err(format!("element is not strictly positive: {}", e));
             }
         }
         for o in &act {
             if *o < 0.0 {
-                return fail(format!("element is negative: {}", o));
+                return eval_err(format!("element is negative: {}", o));
             }
         }
         let (sum_e, sum_o): (f64, f64) = (exp.iter().sum(), act.iter().sum());
@@ -1937,7 +1937,7 @@ pub fn overrides() -> Vec<Ov> {
         }
     }));
     v.push(("Json", "JsonSerialize", 0, false, |ev, a| {
-        let path = string(&a[0], "JsonSerialize", 0)?;
+        let path = general(string(&a[0], "JsonSerialize", 0))?;
         if !matches!(a[1], Value::Tuple(_) | Value::Record(_)) {
             return arg_err(1, "JsonSerialize", "sequence or record", &a[1]);
         }
@@ -1947,7 +1947,7 @@ pub fn overrides() -> Vec<Ov> {
         Ok(Value::Bool(true))
     }));
     v.push(("Json", "ndJsonSerialize", 0, false, |ev, a| {
-        let path = string(&a[0], "ndJsonSerialize", 0)?;
+        let path = general(string(&a[0], "ndJsonSerialize", 0))?;
         let t = match &a[1] {
             Value::Tuple(t) => t,
             x => return arg_err(1, "ndJsonSerialize", "sequence", x),
@@ -1971,7 +1971,7 @@ pub fn overrides() -> Vec<Ov> {
         let path = string(&a[3], "CSVWriteRecord", 3)?;
         let headers = match &a[2] {
             Value::Bool(b) => *b,
-            x => return arg_err(2, "CSVWriteRecord", "boolean", x),
+            x => return general(arg_err(2, "CSVWriteRecord", "boolean", x)),
         };
         let mut text = String::new();
         if headers {
@@ -2083,7 +2083,7 @@ pub fn overrides() -> Vec<Ov> {
     // SVG (tlc2.overrides.SVG): an element as text, and two points computed in floating point.
     v.push(("SVG", "SVGElemToString", 0, false, |ev, a| svg_elem(ev, &a[0])));
     v.push(("SVG", "NodeOfRingNetwork", 0, false, |_, a| {
-        let n: Vec<f64> = (0..5).map(|i| int(&a[i], "NodeOfRingNetwork", i).map(|x| x as i32 as f64)).collect::<R<_>>()?;
+        let n: Vec<f64> = (0..5).map(|i| general(int(&a[i], "NodeOfRingNetwork", i)).map(|x| x as i32 as f64)).collect::<R<_>>()?;
         let angle = (2.0 * std::f64::consts::PI / n[4]) * n[3];
         Ok(svg_point((n[0] + n[2] * angle.cos()) as i32, (n[1] + n[2] * angle.sin()) as i32))
     }));
@@ -2091,9 +2091,9 @@ pub fn overrides() -> Vec<Ov> {
         let coord = |i: usize, f: &str| match unlazy(ev, &a[i])? {
             Value::Record(r) => match r.get(str_id(f)) {
                 Some(Value::Int(x)) => Ok(*x as i32),
-                _ => arg_err(i, "PointOnLine", "record with the integer fields x and y", &a[i]),
+                _ => general(arg_err(i, "PointOnLine", "record with the integer fields x and y", &a[i])),
             },
-            _ => arg_err(i, "PointOnLine", "record with the integer fields x and y", &a[i]),
+            _ => general(arg_err(i, "PointOnLine", "record with the integer fields x and y", &a[i])),
         };
         let seg = int(&a[2], "PointOnLine", 2)? as i32 as f64;
         let on = |f: &str| -> R<i32> {
@@ -2126,14 +2126,14 @@ pub fn overrides() -> Vec<Ov> {
         let path = string(&a[0], "IODeserialize", 0)?;
         let h = ev.host.borrow().clone();
         if !h.exists(&path) {
-            return fail(format!("{} (No such file or directory)", path));
+            return eval_err(format!("{} (No such file or directory)", path));
         }
         let mut bytes = match h.read_file(&path) {
             Ok(b) => b,
-            Err(e) => return fail(e),
+            Err(e) => return eval_err(e),
         };
         if !matches!(a[1], Value::Bool(false)) {
-            bytes = gunzip(&bytes).or_else(|e| fail(format!("IODeserialize: {}: {}", path, e)))?;
+            bytes = gunzip(&bytes).or_else(|e| eval_err(format!("IODeserialize: {}: {}", path, e)))?;
         }
         Dec { b: &bytes, p: 0, handles: vec![] }.r()
     }));
@@ -2141,7 +2141,7 @@ pub fn overrides() -> Vec<Ov> {
     v.push(("IOUtils", "Serialize", 0, false, |ev, a| {
         let opts = match &a[2] {
             Value::Record(r) if matches!(r.get(str_id("format")), Some(Value::Str(s)) if &*str_of(*s) == "TXT") => r,
-            _ => return fail("Serialize: only [format |-> \"TXT\", charset |-> ..., openOptions |-> ...] is supported.".into()),
+            _ => return eval_err("Serialize: only [format |-> \"TXT\", charset |-> ..., openOptions |-> ...] is supported.".into()),
         };
         let (oo, cs) = (opts.get(str_id("openOptions")), opts.get(str_id("charset")));
         let bad_params = || Ok(exec_result(1, "", "Serialize error invalid parameters: payload and file must be strings, charset a string and openOptions a sequence of strings"));

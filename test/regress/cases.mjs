@@ -22,6 +22,65 @@ Step == ENABLED (x' = x + 1 /\\ y' = y /\\ TypeOK')
 Init == x \\in 0..1 /\\ y \\in 0..1
 Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y
         \\/ y < 3 /\\ y' = y + 1 /\\ x' = x`;
+// evaluation errors: E(v) fails for v = 2, in each place TLC evaluates an expression of the specification.
+// TLC's exit status depends on the kind of error and on what its second pass over the state meets
+// (a general error, one of a standard module's operators, Assert, a stack overflow)
+const FAILS = { tuple: '<<1, 1>>[v + 1] = 1', function: '[i \\in {0, 1, 3} |-> 1][v] = 1', head: 'v # 2 \\/ Head(SubSeq(<<1>>, v, 1)) = 1', assert: 'Assert(v # 2, "boom")', overflow: 'v # 2 \\/ Rec(v) = 1' };
+const NEXT = "x' = (x + 1) % 4 /\\ y' \\in {0, 1}", NEXT1 = "x' = (x + 1) % 4 /\\ y' = y", NEXT2 = `(${NEXT}) \\/ (E(x) /\\ x' = x /\\ y' = 1 - y)`;
+const INIT4 = 'x = 0 /\\ y \\in {0, 1, 2, 3}';
+const PLACES = {
+  init: { init: INIT4 + ' /\\ E(y)' },
+  'init-value': { init: 'y \\in {0, 1, 2, 3} /\\ x = (IF E(y) THEN 0 ELSE 0)' },
+  next: { next: 'E(x) /\\ ' + NEXT },
+  'next-primed': { next: NEXT + " /\\ E(x')" },
+  'next-second-action': { next: NEXT2 },
+  'next-second-action-after-violation': { next: NEXT2, defs: 'Inv == x < 3', cfg: 'INVARIANT Inv' },
+  'next-deadlock': { next: "E(x) /\\ x < 1 /\\ x' = x + 1 /\\ y' = y" },
+  invariant: { defs: 'Inv == E(x)', cfg: 'INVARIANT Inv' },
+  'invariant-one-successor': { next: NEXT1, defs: 'Inv == E(x)', cfg: 'INVARIANT Inv' },
+  'invariant-two-states': { defs: 'Inv == E(x + y)', cfg: 'INVARIANT Inv' },
+  'invariant-then-violation': { next: "x' = (x + 1) % 4 /\\ y' \\in {0, 1, 2}", defs: 'Inv == E(x + y) /\\ ~(x = 2 /\\ y = 2)', cfg: 'INVARIANT Inv' },
+  'invariant-second': { defs: 'Inv0 == x \\in 0..3\nInv == E(x)', cfg: 'INVARIANT Inv0\nINVARIANT Inv' },
+  'invariant-initial-state': { init: INIT4, defs: 'Inv == E(y)', cfg: 'INVARIANT Inv' },
+  'invariant-out-of-model': { defs: 'Con == x < 2\nInv == E(x)', cfg: 'CONSTRAINT Con\nINVARIANT Inv' },
+  constraint: { defs: 'Con == E(x)', cfg: 'CONSTRAINT Con' },
+  'constraint-initial-state': { init: INIT4, defs: 'Con == E(y)', cfg: 'CONSTRAINT Con' },
+  'action-constraint': { defs: "AC == E(x')", cfg: 'ACTION_CONSTRAINT AC' },
+  'action-property': { defs: "AP == [][E(x')]_<<x, y>>", cfg: 'PROPERTY AP' },
+  'action-property-one-successor': { next: NEXT1, defs: "AP == [][E(x')]_<<x, y>>", cfg: 'PROPERTY AP' },
+  'action-property-seen-state': { defs: "AP == [][x = 3 => E(x' + 2)]_<<x, y>>", cfg: 'PROPERTY AP' },
+  view: { defs: 'View == <<x, y, E(x)>>', cfg: 'VIEW View' },
+  'view-initial-state': { init: INIT4, defs: 'View == <<x, y, E(y)>>', cfg: 'VIEW View' },
+  assume: { defs: 'ASSUME \\A v \\in {1, 2} : E(v)' },
+  postcondition: { defs: 'Post == E(2)', cfg: 'POSTCONDITION Post' },
+  'property-initial-state': { init: INIT4, defs: 'IP == E(y)', cfg: 'PROPERTY IP' },
+  'property-always': { defs: 'TP == []E(x)', cfg: 'PROPERTY TP' },
+  'property-eventually': { defs: 'TP == <>(E(x) /\\ x = 3)', cfg: 'PROPERTY TP' },
+  'property-eventually-always': { defs: 'TP == <>[]E(x)', cfg: 'PROPERTY TP' },
+  'property-leads-to': { defs: 'TP == (x = 0) ~> (E(x) /\\ x = 3)', cfg: 'PROPERTY TP' },
+  'property-eventually-step': { defs: "TP == <><<E(x) /\\ x' = 3>>_<<x, y>>", cfg: 'PROPERTY TP' },
+  'fairness-weak': { spec: 'Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(E(x) /\\ Next)', defs: 'TP == <>(x = 3)', cfg: 'PROPERTY TP' },
+  'fairness-strong': { spec: "Init /\\ [][Next]_<<x, y>> /\\ SF_<<x, y>>(Next /\\ E(x'))", defs: 'TP == <>(x = 3)', cfg: 'PROPERTY TP' },
+};
+// (where TLC's second pass over the initial states counts states that its first pass did not reach, we differ)
+const NOT_YET = ['invariant-initial-state-tuple', 'invariant-initial-state-overflow', 'constraint-initial-state-tuple', 'constraint-initial-state-overflow',
+  'view-initial-state-overflow', 'property-initial-state-tuple', 'property-initial-state-overflow'];
+const evalErrors = Object.entries(PLACES).flatMap(([place, p]) => Object.entries(FAILS).map(([kind, e]) => ({
+  name: `eval-error-${place}-${kind}`,
+  cfg: (p.spec ? 'SPECIFICATION Spec\n' : 'INIT Init\nNEXT Next\n') + (p.cfg ? p.cfg + '\n' : ''),
+  tla: m('M', 'Naturals, Sequences, TLC', `VARIABLES x, y\nRECURSIVE Rec(_)\nRec(n) == Rec(n + 1) + 1\nE(v) == ${e}\nInit == ${p.init ?? 'x = 0 /\\ y \\in {0, 1}'}\nNext == ${p.next ?? NEXT}\n${p.spec ? 'Spec == ' + p.spec + '\n' : ''}${p.defs ?? ''}`),
+}))).filter(c => !NOT_YET.includes(c.name.slice(11)));
+// an operator whose Java method fails in TLC with an exception that is not the module's own: a general error like
+// any other (75 after TLC's second pass, where a module's own error gives 255), whatever our text for it is
+const javaErrors = Object.entries({ tlcget: 'TLCGet("nosuch")', 'random-element': 'RandomElement({})', 'is-finite-set': 'IsFiniteSet(1)', max: 'Max({})', not: 'Not("a")' }).map(([n, e]) => ({
+  name: 'eval-error-java-method-' + n, cfg: 'INIT Init\nNEXT Next\n',
+  tla: m('M', 'Naturals, FiniteSets, TLC, FiniteSetsExt, Bitwise', `VARIABLES x, y\nInit == x = 0 /\\ y \\in {0, 1}\nNext == (${NEXT}) \\/ (x = 2 /\\ (${e}) = (${e}) /\\ x' = x /\\ y' = 1 - y)`),
+}));
+// a successor with an undefined variable: TLC has counted it, and has dealt with the successors found before it
+const incomplete = Object.entries({ 'second-action': "(x < 3 /\\ x' = x + 1 /\\ y' = y) \\/ (x = 1 /\\ x' = 5)", 'first-action': "(x = 1 /\\ x' = 5) \\/ (x < 3 /\\ x' = x + 1 /\\ y' = y)",
+  'one-action': "x < 3 /\\ \\E i \\in 1..3 : x' = x + i /\\ (i # 2 => y' = y)" }).map(([n, next]) => ({
+  name: 'incomplete-successor-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('M', 'Naturals', `VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == ${next}`),
+}));
 const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
 // a process that logs where it started: strings, numbers and tuples in the state
 const LOG = "VARIABLES phase, n, log\nInit == phase = \"idle\" /\\ n = 0 /\\ log = <<>>\nStart == phase = \"idle\" /\\ n < 4 /\\ phase' = \"busy\" /\\ log' = <<phase, n>> /\\ UNCHANGED n\nStep == phase = \"busy\" /\\ phase' = (IF n = 3 THEN \"late\" ELSE \"idle\") /\\ n' = n + 1 /\\ UNCHANGED log\nReset == phase = \"late\" /\\ phase' = \"idle\" /\\ n' \\in 0..2 /\\ log' = <<>>\nNext == Start \\/ Step \\/ Reset";
@@ -217,4 +276,5 @@ Next == x < 3 /\\ x' = x + 1`) })),
   ...[['a-standard-module', 'Naturals, Sequences', '"zz", "seq", "val", "b", "a"'], ['no-module-named', 'Naturals', '"zz", "level", "out", "d", "e"'],
     ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]
     .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
+  ...evalErrors, ...javaErrors, ...incomplete,
 ];

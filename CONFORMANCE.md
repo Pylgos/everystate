@@ -75,6 +75,30 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   expanded and then at every fourfold growth. When such a check finds a violation, the run stops with
   exit status 13 in both, at a different point, so the state counts and the counterexample differ (TLC's
   differ from run to run). With `-lncheck final` both check once, on the complete graph.
+- An expression that cannot be evaluated: the exit status, the state counts and the behaviour printed
+  are TLC's (945 small models, each kind of error in each place, compared with TLC: 32 differ). The
+  text of the message is often ours, and TLC's list of "nested expressions" is not printed. Still
+  different: an error in an invariant, constraint, VIEW or property on an initial state, where the
+  error comes from inside a value (a tuple applied outside its domain, a stack overflow): TLC counts
+  every initial state as generated, everystate those up to the failing one. An error in a predicate of
+  a temporal property is met when the temporal properties are checked and then reported from the
+  state TLC's search stops at: progress lines have been printed by then (on an initial state TLC
+  stops before "Finished computing initial states"), and a violation that the search finds first is
+  reported instead (`InitialLivenessEvaluationError`). TLC exits with 255 where it fails before it
+  computes initial states (a definition that overrides itself, `CyclicRedefineVars`) or cannot print
+  the state the error is in (`Github696b`); everystate meets these errors in the initial predicate
+  and exits with 75.
+  A condition of a fairness formula or a property that the check of the graph never needs is not
+  evaluated at all, so an error in it is not found (TLC evaluates every one on every step). Whether a
+  module's operator fails with its own error (255) or a general one (75) was compared with TLC for
+  some 200 operator errors; still different are operators that refuse an argument in one and not in
+  the other (`TLCSet` with a string, `SortSeq` with a value for its operator, `Seq(1)`, `CopiesIn`
+  and `BagCardinality` of a function that is not a bag, `BagUnion(1)`), `Assert` with a first argument
+  that is not a Boolean (TLC: a failed assertion, 14), and `RandomElement`, `Permutations` and
+  `BagToSet` of a set that cannot be enumerated (TLC: the module's error, here a general one). A
+  successor with an undefined variable is counted as TLC counts it, but TLC also prints it as the last
+  state, with `null` for the variable. The WebAssembly command (`wasm/cli.mjs`) exits with 255 for
+  every evaluation error.
 - How a value is printed depends, in TLC, on how it was made and not only on what it is; everystate has
   one form for equal values. Where they differ:
   - TLC remembers that a function was defined over an interval. `DOMAIN [i \in 2..3 |-> i]` is printed

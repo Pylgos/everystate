@@ -88,6 +88,10 @@ struct Group {
 
 struct Part {
     preds: Vec<L>,
+    /// the predicates in the order TLC evaluates them in, as far as it is known: that of the formula
+    /// (TLC's particle keeps the terms in the order it derived them). It shows only when one of
+    /// them cannot be evaluated (`Liveness::first_failure`).
+    asked: Vec<L>,
     succ: Vec<usize>,
     // insertion-ordered sets (JS Set semantics): the order decides the numbering of particles
     set: Vec<usize>,
@@ -101,6 +105,10 @@ struct Tableau {
 
 fn config_err<T>(msg: String) -> R<T> {
     err("config", msg)
+}
+/// An error of the specification's expressions, not of what TLC can check.
+fn evaluation_failed(e: &Fail) -> bool {
+    matches!(e, Fail::Tla(t) if t.kind != "config" && t.kind != "error")
 }
 
 pub struct Liveness<'a, 'b> {
@@ -599,6 +607,75 @@ impl<'a, 'b> Liveness<'a, 'b> {
         }
     }
 
+    /// Whether state `t` is consistent with the particles of the tableaux `tabs`, as TLC asks it
+    /// (TBGraphNode.isConsistent: the predicates of a particle up to the first that is false): of the
+    /// initial particles (`init`) or of all. Only an error matters.
+    fn tableau_preds(&mut self, tabs: &[Tableau], t: usize, init: bool) -> R<()> {
+        for tb in tabs {
+            for (i, part) in tb.parts.iter().enumerate() {
+                if init && !tb.init.contains(&i) {
+                    continue;
+                }
+                for x in &part.asked {
+                    let holds = if t < self.s {
+                        self.eval_le(x, t, -1)?
+                    } else {
+                        // (a state that is not expanded yet is not in the graph)
+                        let st = self.checker.state_at(t);
+                        eval_plain(self, x, &st)?
+                    };
+                    if !holds {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// What TLC evaluates of the temporal formulas when state `s` has been expanded (LiveCheck.addNextState):
+    /// the conditions of the possible-error models in `s` and on its steps, and the predicates of the
+    /// tableau in the states the steps lead to.
+    fn as_expanded(&mut self, groups: &[Group], tabs: &[Tableau], s: usize) -> R<()> {
+        let edges = self.e_start[s] as usize..self.e_start[s + 1] as usize;
+        for p in groups.iter().flat_map(|g| &g.pems) {
+            for x in &p.ae_state {
+                self.eval_le(x, s, -1)?;
+            }
+            for e in edges.clone() {
+                for x in p.ae_action.iter().chain(&p.ea) {
+                    self.eval_le(x, s, e as i64)?;
+                }
+            }
+        }
+        for e in edges {
+            self.tableau_preds(tabs, self.e_to[e] as usize, false)?;
+        }
+        Ok(())
+    }
+    /// A predicate of a temporal formula cannot be evaluated: where TLC meets such an error. It
+    /// evaluates the predicates while it searches, those of the tableau in every state it finds and
+    /// the other ones in every state it has expanded, and stops at the first that fails; the check of
+    /// the graph evaluates what it needs when it needs it, so it comes to the error later, and maybe to
+    /// another one. Gives the first initial state (true) or expanded state (false) at which an
+    /// evaluation fails, taking the states in the order of the search, and the error.
+    fn first_failure(&mut self, groups: &[Group]) -> Option<(bool, usize, Box<Fail>)> {
+        let tabs: Vec<Tableau> = groups.iter().filter_map(|g| self.build_tableau(&g.tf).ok()).collect();
+        let c = self.checker;
+        for &i in &c.inits {
+            match self.tableau_preds(&tabs, i as usize, true) {
+                Err(e) if evaluation_failed(&e) => return Some((true, i as usize, e)),
+                _ => {}
+            }
+        }
+        for s in 0..self.s {
+            match self.as_expanded(groups, &tabs, s) {
+                Err(e) if evaluation_failed(&e) => return Some((false, s, e)),
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn has_action(&self, x: &LE) -> bool {
         match x {
             LE::Atom { lvl, .. } => *lvl == 2,
@@ -872,7 +949,10 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
             let id = parts.len();
             let preds = p.0.iter().filter(|f| forms[**f].kind == Kind::Pred).map(|f| forms[*f].le.clone()).collect();
-            parts.push(Part { preds, succ: vec![], set: p.0, next: p.1 });
+            let mut ids: Vec<usize> = p.0.iter().copied().filter(|f| forms[*f].kind == Kind::Pred).collect();
+            ids.sort_unstable();
+            let asked = ids.iter().map(|f| forms[*f].le.clone()).collect();
+            parts.push(Part { preds, asked, succ: vec![], set: p.0, next: p.1 });
             part_ids.insert(key, id);
             id
         };
@@ -1656,6 +1736,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
     drop(live);
     let r = match found {
         Ok(r) => r,
+        Err(e) if evaluation_failed(&e) => Some(c.live_failed(&e, false, Some(sid))),
         Err(e) => Some(c.error(c.describe_err(&e, true), None)),
     };
     ck.onfly = Some(of);
@@ -1755,7 +1836,12 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
 pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckResult> {
     let (code, message) = eval_postconditions(model, None)?;
     let mut result = checker.error(message, None);
-    result.code = Some(code);
+    if code == 0 {
+        // (a stack overflow: TLC has no report of its own for it)
+        result.exit = Some(255);
+    } else {
+        result.code = Some(code);
+    }
     Some(result)
 }
 
@@ -1782,6 +1868,7 @@ pub fn postconditions_after(model: &Model, res: &CheckResult) -> Option<(u32, St
 /// the code and the message of the first that is not true.
 fn eval_postconditions(model: &Model, ce: Option<Value>) -> Option<(u32, String)> {
     let ev = model.ev;
+    let ce_none = ce.is_none();
     *ev.counterexample.borrow_mut() = ce;
     let mut found = None;
     for pc in &model.postconditions {
@@ -1791,6 +1878,7 @@ fn eval_postconditions(model: &Model, ce: Option<Value>) -> Option<(u32, String)
         ev.prime_depth.set(0);
         ev.call_depth.set(0);
         match ev.eval(pc.pred.e, &pc.pred.ctx) {
+            Err(e) if ce_none && matches!(&*e, Fail::Tla(t) if t.kind == "stack" || t.kind == "deep") => found = Some((0, describe(&e))),
             Err(e) => found = Some((2405, format!("Evaluating postcondition {} failed.\n{}", at, describe(&e)))),
             Ok(Value::Bool(true)) => continue,
             Ok(_) if pc.possible => {
@@ -1998,7 +2086,7 @@ impl PreparedLiveness {
     /// over from an earlier call: simulation calls this with a new graph every time.
     pub fn check<'a>(&mut self, model: &'a Model, checker: &Checker<'a>) -> R<Option<CheckResult>> {
         self.kept = Kept::default();
-        let r = self.check_upto(model, checker, checker.states.len());
+        let r = self.check_graph(model, checker, checker.states.len(), false);
         self.kept = Kept::default();
         r
     }
@@ -2006,7 +2094,13 @@ impl PreparedLiveness {
     /// Checks the graph of the first `limit` states of `checker`, which must be the graph of the last
     /// call with more states added (the search expands states in the order of their numbers, and an
     /// expanded state's successors do not change).
+    /// A predicate that cannot be evaluated is reported as TLC reports it, from where its search
+    /// stops at it (`Liveness::first_failure`, `Checker::live_failed`).
     pub fn check_upto<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, limit: usize) -> R<Option<CheckResult>> {
+        self.check_graph(model, checker, limit, true)
+    }
+    /// `searched`: the graph is that of a breadth-first search.
+    fn check_graph<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, limit: usize, searched: bool) -> R<Option<CheckResult>> {
         if self.groups.is_empty() {
             return Ok(None);
         }
@@ -2030,6 +2124,14 @@ impl PreparedLiveness {
                     found = r;
                     break;
                 }
+            }
+        }
+        if searched && matches!(&found, Err(e) if evaluation_failed(e)) {
+            if let Err(e) = std::mem::replace(&mut found, Ok(None)) {
+                found = Ok(Some(match live.first_failure(&self.groups) {
+                    Some((init, s, e)) => checker.live_failed(&e, init, Some(s)),
+                    None => checker.live_failed(&e, false, None),
+                }));
             }
         }
         self.atoms = live.atoms;

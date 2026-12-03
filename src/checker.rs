@@ -40,6 +40,11 @@ pub struct CheckResult {
     pub call_stack: Option<String>,
     /// TLC message code for `message`, when it is not a generic error
     pub code: Option<u32>,
+    /// TLC's exit status, when it is not the one of `status` and `code` (an evaluation error: `failed`)
+    pub exit: Option<i32>,
+    /// an evaluation error of the search, before TLC's second pass over the step (`second_pass`): the
+    /// state that was being expanded, and the exit status when that pass meets no error
+    pub(crate) redo: Option<(usize, i32)>,
     pub generated: u64,
     pub distinct: u64,
     pub queue: u64,
@@ -806,6 +811,8 @@ pub struct Checker<'a> {
     /// ACTION_CONSTRAINT, VIEW, SYMMETRY, action property or recorded graph. Otherwise every successor is
     /// allocated before it is looked up.
     flat: bool,
+    /// the action `successors_with` is evaluating, or evaluated last
+    act_now: Cell<u32>,
     /// the compiled actions and invariants (see compile.rs); None with EVERYSTATE_EVAL=tree
     plans: Option<crate::compile::Plans>,
     /// Flat and one worker: states are kept as rows of value ids (`IdStore`), successors are found as
@@ -936,6 +943,7 @@ impl<'a> Checker<'a> {
             cur_level: 0,
             empty: StateData::blank(0),
             plans: if crate::compile::enabled() { Some(crate::compile::compile(model, ext.is_none())) } else { None },
+            act_now: Cell::new(0),
             flat: !opts_record && model.constraints.is_empty() && model.action_constraints.is_empty() && model.view.is_none() && model.symmetry.is_none(),
             idmode: false,
             store: IdStore { nv: model.vars.len(), ..Default::default() },
@@ -1281,6 +1289,8 @@ impl<'a> Checker<'a> {
             also: None,
             call_stack: None,
             code: None,
+            exit: None,
+            redo: None,
             generated: self.generated,
             distinct: self.states.len() as u64,
             queue: (self.states.len() - self.head.min(self.states.len())) as u64,
@@ -1296,6 +1306,200 @@ impl<'a> Checker<'a> {
         r.message = Some(message);
         r.trace = trace;
         r
+    }
+    /// The result for an evaluation that failed while state `sid` was expanded: in an action, a
+    /// constraint or the VIEW (ModelChecker.doNextFailed). `named`: the message, its code and its exit
+    /// status when TLC says what it was evaluating (an invariant, an action property).
+    ///
+    /// TLC's exit status is that of the last error code it has, and it expands the state once more
+    /// to find the expressions that failed (`second_pass`), which usually ends with another code:
+    ///   - a stack overflow is reported as it is, without a second pass (255);
+    ///   - an exception of the second pass that is the error of a module's operator has that error's
+    ///     code: 14 for an Assert that fails, 255 for every other one;
+    ///   - any other exception of the second pass is "the nested expressions" (75);
+    ///   - a second pass that meets no error leaves the code of the first report: that of `named`,
+    ///     and without it 14 for an Assert and 255 for anything else.
+    fn failed(&self, e: &Fail, named: Option<(String, u32, i32)>, trace: Vec<TraceStep>, sid: usize) -> CheckResult {
+        let kind = match e {
+            Fail::Tla(t) => t.kind,
+            _ => "",
+        };
+        if kind == "stack" || kind == "deep" {
+            // (TLC's worker does not know which successor it was looking at)
+            let mut r = self.error(self.describe_err(e, true), Some(self.trace_to(sid)));
+            r.exit = Some(255);
+            return r;
+        }
+        if !matches!(e, Fail::Tla(_)) {
+            return self.error(self.describe_err(e, true), Some(trace));
+        }
+        let mut r = match named {
+            Some((text, code, quiet)) => {
+                let mut r = self.error(text, Some(trace));
+                r.code = Some(code);
+                r.redo = Some((sid, quiet));
+                r
+            }
+            None => {
+                let mut r = self.error(self.describe_err(e, true), Some(trace));
+                r.redo = Some((sid, Self::first_exit(e)));
+                r
+            }
+        };
+        if r.code.is_none() && (kind == "module" || kind == "assert") {
+            // (TLC prints the error of a module's operator as it is, under the error's own code)
+            r.code = Some(if kind == "assert" { 2132 } else { 1000 });
+        }
+        r
+    }
+    /// The result for a predicate of a temporal formula that cannot be evaluated: TLC evaluates it when
+    /// it has expanded state `s` (Worker.doNextCheckLiveness) or found the initial state `s` (`init`),
+    /// and stops there, with the states it has by then. Without `s` it is not known where.
+    pub(crate) fn live_failed(&self, e: &Fail, init: bool, s: Option<usize>) -> CheckResult {
+        let Some(s) = s else {
+            let mut r = self.error(self.describe_err(e, true), None);
+            r.exit = Some(Self::first_exit(e));
+            return r;
+        };
+        if init {
+            // (TLC goes through the initial states once more, and has them all in the end)
+            let mut r = self.error(self.describe_err(e, true), Some(vec![TraceStep { state: self.state_at(s), action: None, id: -1 }]));
+            r.exit = Some(255);
+            r.generated = self.init_generated;
+            r.distinct = self.init_distinct;
+            r.queue = self.init_distinct;
+            r.depth = 1;
+            return r;
+        }
+        let mut r = self.error(self.describe_err(e, true), Some(self.trace_to(s)));
+        if matches!(e, Fail::Tla(t) if t.kind == "module" || t.kind == "assert") {
+            r.code = Some(if Self::first_exit(e) == 14 { 2132 } else { 1000 });
+        }
+        r.exit = Some(Self::first_exit(e));
+        // the states found when `s` had been expanded: those its steps and the steps before lead to
+        let m = self.model;
+        let (mut generated, mut distinct) = (self.init_generated, self.init_distinct as usize);
+        for i in 0..=s {
+            let to = &self.steps.to(i);
+            generated += to.len() as u64;
+            distinct = to.iter().fold(distinct, |d, &t| d.max(t as usize + 1));
+        }
+        if !m.constraints.is_empty() || !m.action_constraints.is_empty() {
+            // (a step out of the model is not recorded, and counts as a state generated)
+            let (mut succs, mut acts) = (vec![], vec![]);
+            let mut all = self.init_generated;
+            for i in 0..=s {
+                succs.clear();
+                acts.clear();
+                if self.successors(&self.state_at(i), &mut succs, &mut acts).is_err() {
+                    all = generated;
+                    break;
+                }
+                all += succs.len() as u64 + self.ev.extra_generated.replace(0);
+            }
+            generated = all;
+        }
+        r.generated = generated;
+        r.distinct = distinct as u64;
+        r.queue = (distinct - (s + 1).min(distinct)) as u64;
+        r.depth = self.level_of(distinct.max(1) - 1);
+        r
+    }
+    /// The exit status of an evaluation error that TLC reports as it is: the Assert of the TLC module
+    /// has an exit status of its own.
+    pub(crate) fn first_exit(e: &Fail) -> i32 {
+        if matches!(e, Fail::Tla(t) if t.kind == "assert") { 14 } else { 255 }
+    }
+    /// The exit status when TLC's second pass ends with this error (`failed`).
+    fn thrown_exit(e: &Fail) -> i32 {
+        match e {
+            Fail::Tla(t) if t.kind == "assert" => 14,
+            Fail::Tla(t) if t.kind == "module" => 255,
+            _ => 75,
+        }
+    }
+    /// TLC's second pass over the step of an evaluation error (ModelChecker.modelCheckImpl: `doNext`
+    /// with a CallStackTool, which records the expressions being evaluated). It takes the successors
+    /// of state `sid` again, one action after the other, and does with each what the search does, but
+    /// reports nothing: it ends at a violation, and at the first evaluation that fails. What it does
+    /// shows all the same. A successor the search had not come to is in TLC's set of fingerprints after
+    /// it, and in the queue when nothing was wrong with it; and the exit status is that of the
+    /// exception that ended the pass, if one did (`failed`).
+    fn second_pass(&mut self, r: &mut CheckResult, sid: usize, quiet: i32) {
+        let s = self.state_at(sid);
+        let lvl = self.level_of(sid);
+        self.set_level(lvl);
+        let (mut succs, mut acts) = (vec![], vec![]);
+        let found = self.successors(&s, &mut succs, &mut acts);
+        self.ev.extra_generated.set(0);
+        // (TLC computes all successors by one action before it looks at any: of an action that cannot
+        // be evaluated it has none, and of one that leaves a variable undefined all up to that state)
+        let whole = match &found {
+            Err(e) if !matches!(**e, Fail::Check { .. }) => acts.iter().take_while(|&&a| a < self.act_now.get()).count(),
+            _ => acts.len(),
+        };
+        let mut new: std::collections::HashSet<u64> = Default::default();
+        let mut pass: R<bool> = Ok(true);
+        for t in succs.iter().take(whole) {
+            pass = self.second_look(r, &s, t, lvl, &mut new);
+            if !matches!(pass, Ok(true)) {
+                break;
+            }
+        }
+        r.exit = Some(match (pass, found) {
+            (Err(e), _) => Self::thrown_exit(&e),
+            (Ok(true), Err(e)) if !matches!(*e, Fail::Check { .. }) => Self::thrown_exit(&e),
+            _ => quiet,
+        });
+    }
+
+    /// `second_pass`: the successor `t` of `s`. False at a violation, where the pass ends.
+    fn second_look(&mut self, r: &mut CheckResult, s: &StateRef, t: &StateRef, lvl: u32, new: &mut std::collections::HashSet<u64>) -> R<bool> {
+        let m = self.model;
+        self.set_level(lvl + 1);
+        let mut in_model = true;
+        for c in &m.constraints {
+            if !self.eval_pred(c, t, None)? {
+                in_model = false;
+                break;
+            }
+        }
+        self.set_level(lvl);
+        if in_model {
+            for c in &m.action_constraints {
+                if !self.eval_pred(c, s, Some(t))? {
+                    in_model = false;
+                    break;
+                }
+            }
+        }
+        self.set_level(lvl + 1);
+        // (TLC checks the invariants of a state outside the model, too)
+        let mut unseen = true;
+        if in_model {
+            let fp = self.fingerprint(t)?;
+            unseen = !self.fps.contains(fp) && new.insert(fp);
+            if unseen {
+                r.distinct += 1;
+            }
+        }
+        if unseen {
+            match self.broken_invariant(t, None) {
+                Some((_, Err(e))) => return Err(e),
+                Some(_) => return Ok(false),
+                None => {}
+            }
+        }
+        self.set_level(lvl);
+        for p in &m.implied_actions {
+            if !self.eval_pred(p, s, Some(t))? {
+                return Ok(false);
+            }
+        }
+        if in_model && unseen {
+            r.queue += 1;
+        }
+        Ok(true)
     }
 
     fn outdegree(&self) -> Option<Outdegree> {
@@ -1438,6 +1642,13 @@ impl<'a> Checker<'a> {
             match ev.eval(a.e, &None) {
                 Err(e) => {
                     let mut r = match *e {
+                        // (TLC has no report of its own for a stack overflow in an assumption)
+                        Fail::Tla(t) if t.kind == "stack" || t.kind == "deep" => {
+                            let mut r = self.error(self.describe_err(&Fail::Tla(t), true), None);
+                            r.exit = Some(255);
+                            r.print_summary = false;
+                            return Some(r);
+                        }
                         Fail::Tla(t) => self.error(format!("Evaluating assumption {} failed.\n{}", at, t.msg), None),
                         _ => self.error(format!("Evaluating assumption {} failed.", at), None),
                     };
@@ -1603,7 +1814,7 @@ impl<'a> Checker<'a> {
                     r.message = Some(message);
                     r
                 }
-                ref other => self.error(self.describe_err(other, true), None),
+                ref other => self.init_failed(other, None),
             });
         }
         // the workers may take the initial states up to one the sequential code has to look at
@@ -1619,6 +1830,17 @@ impl<'a> Checker<'a> {
             }
         }
         None
+    }
+
+    /// The result for an evaluation that failed while the initial states were computed (`state`: in
+    /// that state, which the initial predicate gave). TLC computes them once more to find the
+    /// expressions that failed, fails again, and exits with the status of that: 75, whatever failed.
+    fn init_failed(&self, e: &Fail, state: Option<Vec<TraceStep>>) -> CheckResult {
+        let mut r = self.error(self.describe_err(e, true), state);
+        if matches!(e, Fail::Tla(_)) {
+            r.exit = Some(75);
+        }
+        r
     }
 
     /// Counts, stores and checks one initial state; a result when the run ends with it.
@@ -1668,17 +1890,14 @@ impl<'a> Checker<'a> {
         self.sync_stats();
         let one = |id: i64| Some(vec![TraceStep { state: s.clone(), action: None, id }]);
         if let Err(e) = step {
-            return Some(self.error(self.describe_err(&e, true), one(-1)));
+            return Some(self.init_failed(&e, one(-1)));
         }
         if unseen {
             if let Some((ii, res)) = self.broken_invariant(&s, None) {
                 let inv = &m.invariants[ii];
                 match res {
-                    Err(e) => {
-                        let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, true)), one(-1));
-                        r.code = Some(2111);
-                        return Some(r);
-                    }
+                    // (TLC does not say which invariant: the error, and the state)
+                    Err(e) => return Some(self.init_failed(&e, one(-1))),
                     Ok(_) => {
                         let mut r = self.result("invariant-init");
                         r.name = Some(inv.name.clone());
@@ -1690,9 +1909,7 @@ impl<'a> Checker<'a> {
             }
             for p in &m.implied_inits {
                 match self.eval_pred(p, &s, None) {
-                    Err(e) => {
-                        return Some(self.error(format!("Evaluating property {} failed.\n{}", p.name, self.describe_err(&e, true)), one(-1)));
-                    }
+                    Err(e) => return Some(self.init_failed(&e, one(-1))),
                     Ok(false) => {
                         let mut r = self.result("implied-init");
                         r.name = Some(p.name.clone());
@@ -1771,6 +1988,7 @@ impl<'a> Checker<'a> {
             None => &[],
         };
         for (ai, a) in actions.iter().enumerate() {
+            self.act_now.set(ai as u32);
             if let Some(r) = rows {
                 r.borrow_mut().meta.cur_act = ai as u32;
             }
@@ -1878,7 +2096,14 @@ impl<'a> Checker<'a> {
     }
     fn step_holds_one(&self, p: &Pred, s: &StateRef, t: &StateRef, sid: usize, ai: usize, id: i64, new: bool) -> Option<CheckResult> {
         match self.eval_pred(p, s, Some(t)) {
-            Err(e) => Some(self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), Some(self.trace_plus(sid, t, ai, id)))),
+            Err(e) => {
+                let text = format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true));
+                let mut r = self.failed(&e, Some((text, 2113, 13)), self.trace_plus(sid, t, ai, id), sid);
+                if new {
+                    r.queue = r.queue.saturating_sub(1); // the new state has not been enqueued yet
+                }
+                Some(r)
+            }
             Ok(false) => {
                 let mut r = self.result("action-property");
                 r.name = Some(p.name.clone());
@@ -2117,6 +2342,9 @@ impl<'a> Checker<'a> {
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
         let mut r = self.search(events);
+        if let Some((sid, quiet)) = r.redo.take() {
+            self.second_pass(&mut r, sid, quiet);
+        }
         self.ev.trace_at.take();
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::finish(self);
@@ -2278,18 +2506,27 @@ impl<'a> Checker<'a> {
             } else {
                 self.successors(&s, &mut succs, &mut succ_act)
             };
+            // An action that cannot be evaluated: TLC has by then dealt with every successor found
+            // before (a worker takes each one as it is found), so they are looked at first, each as a
+            // state of its own, and the error is reported after them (`failed`, below).
+            let mut failed: Option<Box<Fail>> = None;
+            let generated_failed = generated.is_err();
             if let Err(e) = generated {
-                return match *e {
-                    Fail::Check { status, message } => {
-                        let mut r = self.result(status);
-                        r.message = Some(message);
-                        r.trace = Some(self.trace_to(sid));
-                        r.queue = (self.states.len() - self.head) as u64;
-                        r
+                failed = Some(e);
+                if idmode || flat {
+                    if idmode {
+                        self.fill_state(&s, &s_full, sid);
                     }
-                    ref other => self.error(self.describe_err(other, true), Some(self.trace_to(sid))),
-                };
+                    succs.clear();
+                    succ_act.clear();
+                    ev.extra_generated.set(0);
+                    failed = self.successors(&s, &mut succs, &mut succ_act).err();
+                }
             }
+            // (how the successors of this state are held: as values when they were computed again, also
+            // when that went through, since the rows of the first attempt are not all of them)
+            let again = generated_failed && (idmode || flat);
+            let (idmode, flat, late) = (idmode && !again, flat && !again, idmode && again);
             let extra = ev.extra_generated.replace(0);
             self.generated += extra;
             let mut fresh = 0u32;
@@ -2338,7 +2575,7 @@ impl<'a> Checker<'a> {
                         // again, each with its row, in the same order, and this one is taken again)
                         let fill = || self.fill_state(&s, &s_full, sid);
                         if let Err(e) = self.successors_ids(&s, Some(&fill), &mut cur_ids, &idrows, None) {
-                            return self.error(self.describe_err(&e, true), Some(self.trace_to(sid)));
+                            return self.failed(&e, None, self.trace_to(sid), sid);
                         }
                         assert_eq!(idrows.borrow().len(), succ_act.len(), "the successors of a state, found again");
                         self.id_fingerprints(&s, &cur_ids, &pterms, &idrows.borrow(), &mut row_fps);
@@ -2427,6 +2664,8 @@ impl<'a> Checker<'a> {
                 let mut in_model = true;
                 let mut unseen = true;
                 let mut id: i64 = -1;
+                // the VIEW of the state cannot be evaluated
+                let mut no_fp = false;
                 let step: R<()> = (|| {
                     self.set_level(lvl + 1);
                     for c in 0..m.constraints.len() {
@@ -2448,7 +2687,7 @@ impl<'a> Checker<'a> {
                     if in_model {
                         let fp = match known_fp {
                             Some(fp) => fp,
-                            None => self.fingerprint(&t)?,
+                            None => self.fingerprint(&t).inspect_err(|_| no_fp = true)?,
                         };
                         let nid = self.states.len();
                         match self.fps.put(fp, self.set_id()) {
@@ -2458,6 +2697,10 @@ impl<'a> Checker<'a> {
                                     let r = idrows.borrow();
                                     let row = if keyed { &key_row } else { r.row(i, nv).unwrap_or(&recipe_row) };
                                     self.store.push_row(row, &r);
+                                    self.states.push(self.empty.clone());
+                                } else if late {
+                                    // (a search on ids: the state as a row all the same)
+                                    canon_state(&t, nv).with(|v| self.store.push_values(v));
                                     self.states.push(self.empty.clone());
                                 } else if let Some(st) = &mut self.ext {
                                     st.push(&t, sid as u32, ai as i32).or_else(store_failed)?;
@@ -2501,8 +2744,12 @@ impl<'a> Checker<'a> {
                 })();
                 if let Err(e) = step {
                     // (after a failure of the state store the states of a trace cannot be read back)
-                    let trace = if self.ext.as_ref().is_some_and(|st| st.failed().is_some()) { None } else { Some(self.trace_plus(sid, &t, ai, -1)) };
-                    return self.error(self.describe_err(&e, true), trace);
+                    if self.ext.as_ref().is_some_and(|st| st.failed().is_some()) {
+                        return self.error(self.describe_err(&e, true), None);
+                    }
+                    // (TLC prints a state by its fingerprint, and has none for this one)
+                    let trace = if no_fp { self.trace_to(sid) } else { self.trace_plus(sid, &t, ai, -1) };
+                    return self.failed(&e, None, trace, sid);
                 }
                 if unseen {
                     // (the search on ids: an invariant known to hold in this state is not evaluated)
@@ -2512,9 +2759,9 @@ impl<'a> Checker<'a> {
                         let inv = &m.invariants[ii];
                         match res {
                             Err(e) => {
-                                let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), Some(self.trace_plus(sid, &t, ai, id)));
-                                r.code = Some(2111);
-                                if !in_model {
+                                let text = format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false));
+                                let mut r = self.failed(&e, Some((text, 2111, 76)), self.trace_plus(sid, &t, ai, id), sid);
+                                if !in_model && r.redo.is_some() {
                                     r.call_stack = Some(self.nested_expressions(inv, &t, None));
                                 }
                                 if in_model {
@@ -2545,6 +2792,21 @@ impl<'a> Checker<'a> {
                 if let Some(r) = res {
                     return r;
                 }
+            }
+            if let Some(e) = failed {
+                return match *e {
+                    Fail::Check { status, message } => {
+                        let mut r = self.result(status);
+                        r.message = Some(message);
+                        r.trace = Some(self.trace_to(sid));
+                        r.queue = (self.states.len() - self.head) as u64;
+                        if status == "incomplete" {
+                            r.generated += 1; // (TLC counts the successor before it looks at it)
+                        }
+                        r
+                    }
+                    ref other => self.failed(other, None, self.trace_to(sid), sid),
+                };
             }
             self.note_outdeg(fresh);
             let dead = succ_act.is_empty() && self.opts.check_deadlock;

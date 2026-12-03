@@ -298,7 +298,8 @@ everystate [options] SPEC[.tla]
 ```
 
 Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error,
-151 config error.
+151 config error. An expression that cannot be evaluated gives TLC's status for it: 75 in most places,
+255 or 14 (`Assert`) where TLC gives those.
 
 Environment: actions, invariants and state constraints are compiled before the search, and a cache
 of local steps reuses work between states that agree on what a step reads (a fixed-size table, 32 MB
