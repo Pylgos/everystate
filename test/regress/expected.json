@@ -603,5 +603,25 @@
   "exit": 0,
   "generated": 156,
   "distinct": 39
+ },
+ "string-order-a-standard-module": {
+  "exit": 0,
+  "generated": 17,
+  "distinct": 16
+ },
+ "string-order-no-module-named": {
+  "exit": 0,
+  "generated": 8,
+  "distinct": 7
+ },
+ "string-order-its-own-tokens": {
+  "exit": 0,
+  "generated": 14,
+  "distinct": 13
+ },
+ "string-order-bags": {
+  "exit": 0,
+  "generated": 11,
+  "distinct": 10
  }
 }

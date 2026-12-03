@@ -34,9 +34,30 @@ Everything below was read from the code. Items marked **(not traced)** were not 
   (tla2sany/semantic/StringNode.java:35-39, created at tla2sany/semantic/Generator.java:3076).
   Consequence: a string `"x"` whose contents equal an identifier/keyword that was already lexed gets
   that identifier's (earlier) token; otherwise it gets a token at semantic-analysis time.
-- Built-in names are interned by static initializers before any of this
-  (e.g. tla2sany/semantic/ASTConstants.java:117-140, V/RecordValue.java:44-53). **(Exact global order
-  across modules/static init not traced.)**
+- Built-in names are interned by static initializers (e.g. tla2sany/semantic/ASTConstants.java:117-140).
+- The whole order, read from the table itself after runs of the nightly of 2026-11-06
+  (`UniqueString.uidToUniqueString(tok)` for tok = 1, 2, ... in a shutdown hook):
+  1. the configuration's model values and strings;
+  2. the built-in operators and every spelling of them (`STRING`, `FALSE`, ..., `$AngleAct`, ..., `\leq`, `≤`, ...);
+  3. the root module's header (`---- MODULE` is one token, then the name, then the dashes), then the
+     kinds of syntax tree nodes (`N_ActDecl`, ...), then the image of every further token of the root
+     module in the order of the text: identifiers, keywords, numbers, punctuation, strings with their
+     quotes. An infix operator in use also gets a name with a dot (`=.`, `\in.`);
+  4. the tokens of the other modules, one module at a time in the order of SpecObj.loadSpec
+     (modanalyzer/SpecObj.java:903-990): `findNextUnresolvedExtention` (the first unresolved name after
+     EXTENDS of the root, else recursively of its resolved extendees, then of its resolved instancees),
+     and when there is none `findNextUnresolvedInstantiation`. ParameterizedSpecObj adds `_TLCTrace`
+     (the module of the POSTCONDITION that writes the trace file) to the root's extendees, so `TLC`,
+     `TLCExt`, `Naturals`, `Sequences`, `FiniteSets` and `Integers` are always read;
+  5. `LAMBDA`, `$$InAssume`, `nullODN`, `nullOpArg`, `nullLabelNode`, then the contents of the strings,
+     module by module in the order of SpecObj.calculateDependencies (extendees, instancees, the module);
+     the names of an instance's operators (`I!Op`) are made here too;
+  6. the Java method names of the overrides of the loaded modules (`SelectInSeq`, `error`, `getTrace`,
+     ...; their order differs from run to run), the trace file's name, the strings made by constant
+     definitions, `UnnamedAction`, the field names of TLCGet("config"), "revision" and "stats", the
+     seeds, the jar's path, the field names of an action's record (`beginLine`, ..., `name`, `location`,
+     `context`, `parameters`, `_action`);
+  7. strings made while assumptions, initial states and steps are evaluated.
 
 Fingerprints use string *contents* (V/RecordValue.java:743-746), so only ordering, not state identity,
 depends on the intern order.
@@ -711,6 +732,8 @@ checkSccs). No progress line precedes a periodic check. Each run prints 2192
 | 2187 | TLC_MODE_MC | `Running breadth-first search Model-Checking with fp %13% and seed %12% with %1% worker%2% on %3% cores with %10%MB heap and %11%MB offheap memory` + (` [pid: %14%]` if pid known) + ` (%4% %5% %6%, %7% %8% %9%, %15%, %16%).` (:1166-1178); parameter order in tlc2/TLC.java:1578-1595 |
 | 2220 / 2219 | TLC_SANY_START / END | `Starting SANY...` / `SANY finished.` - **printed only in tool mode** (TI/SpecProcessor.java:414-444) |
 | 2185 | TLC_STARTING | `Starting... (<now>)` |
+| 2265 | TLC_INTEGER_TOO_BIG | `TLC can't handle a number this big.` + newline + the numeral as written (`\hFFFFFFFF`, `0002147483648`). For any numeral above 2^31 - 1 in any module read, used or not (so `-2147483648` cannot be written), but not in a proof, in USE / HIDE, in a theorem that is an ASSUME ... PROVE, or in the substitutions of an INSTANCE that brings no definition (processConstants does not go there); after `Starting...` and before the configuration's names are looked up; exit 255. The first one in the order of SpecProcessor.processConstants (:1950-2090): the modules in the order of their semantic processing, of each its definitions, inner modules, assumptions, theorems |
+| 2244 | TLC_CANT_HANDLE_REAL_NUMBERS | `TLC can't handle real numbers.` + newline + the decimal as written; same place, exit 151. A number too big in the configuration file is a java.lang.NumberFormatException (`For input string: "3000000007"`) before any module is read, exit 255 |
 | 2189 | TLC_COMPUTING_INIT | `Computing initial states...` |
 | 2269 | TLC_COMPUTING_INIT_PROGRESS | `Computed %1% initial states...` (when the count is a power of two > 1) |
 | 2190 | TLC_INIT_GENERATED1 | `Finished computing initial states: %1% distinct state%2% generated at <now>.` |

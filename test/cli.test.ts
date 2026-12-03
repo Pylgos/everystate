@@ -721,12 +721,13 @@ test('RandomElement of a walked set of subsets is the element at the position dr
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-random-'));
   fs.writeFileSync(path.join(dir, 'Draw.cfg'), '');
   const drawn = (set: string) => {
-    fs.writeFileSync(path.join(dir, 'Draw.tla'), `---- MODULE Draw ----\nEXTENDS Naturals, FiniteSetsExt, TLC\nS == ${set}\nASSUME PrintT(<<RandomElement(S), RandomElement(S), RandomElement(S), RandomElement(1..1000)>>)\n====\n`);
+    fs.writeFileSync(path.join(dir, 'Draw.tla'), `---- MODULE Draw ----\nEXTENDS Naturals, FiniteSetsExt, TLC\nS == ${set}\nASSUME PrintT(ToString(<<RandomElement(S), RandomElement(S), RandomElement(S), RandomElement(1..1000)>>))\n====\n`);
     const r = spawnSync(bin, ['Draw.tla'], { cwd: dir, encoding: 'utf8' });
     assert.equal(r.status, 0, set + '\n' + r.stdout);
-    return /^<<.*>>$/m.exec(r.stdout)![0];
+    // (as a string: PrintT breaks a longer value into lines, as TLC does)
+    return /^"<<.*>>"$/m.exec(r.stdout)![0];
   };
-  assert.equal(drawn('SUBSET (1..21)'), '<<{1, 5, 7, 12, 13, 15, 19}, {8, 9, 11, 12, 14, 15, 19, 20, 21}, {4, 5, 7, 10, 11, 12, 14, 15, 17, 19, 20}, 490>>');
+  assert.equal(drawn('SUBSET (1..21)'), '"<<{1, 5, 7, 12, 13, 15, 19}, {8, 9, 11, 12, 14, 15, 19, 20, 21}, {4, 5, 7, 10, 11, 12, 14, 15, 17, 19, 20}, 490>>"');
   assert.equal(drawn('kSubset(9, 1..22)'), drawn('{s \\in kSubset(9, 1..22) : TRUE}'));
   fs.rmSync(dir, { recursive: true });
 });

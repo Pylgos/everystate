@@ -4,6 +4,7 @@ use crate::ast::Param;
 use crate::eval::{Evaluator, RegKey};
 use crate::intern::*;
 use crate::modules::*;
+use crate::pprint::{pfmt, ppr};
 use crate::value::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -16,19 +17,19 @@ fn fail<T>(msg: String) -> R<T> {
 fn int(v: &Value, op: &str, i: usize) -> R<i64> {
     match v {
         Value::Int(x) => Ok(*x),
-        _ => fail(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, fmt(v))),
+        _ => fail(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
 fn seq<'a>(v: &'a Value, op: &str, i: usize) -> R<&'a Rc<TupleV>> {
     match v {
         Value::Tuple(t) => Ok(t),
-        _ => fail(format!("The {} argument of {} should be a sequence, but instead it is:\n{}", ORD[i], op, fmt(v))),
+        _ => fail(format!("The {} argument of {} should be a sequence, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
 fn set<'a>(v: &'a Value, op: &str, i: usize) -> R<&'a Rc<SetV>> {
     match v {
         Value::Set(s) => Ok(s),
-        _ => fail(format!("The {} argument of {} should be a set, but instead it is:\n{}", ORD[i], op, fmt(v))),
+        _ => fail(format!("The {} argument of {} should be a set, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
 fn check_int(n: i64, what: impl FnOnce() -> String) -> R<Value> {
@@ -38,10 +39,10 @@ fn check_int(n: i64, what: impl FnOnce() -> String) -> R<Value> {
     Ok(Value::Int(n))
 }
 fn arg_err<T>(i: usize, op: &str, what: &str, v: &Value) -> R<T> {
-    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, fmt(v)))
+    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, pfmt(v)))
 }
 fn one_arg_err<T>(op: &str, what: &str, v: &Value) -> R<T> {
-    fail(format!("The argument of {} should be a {}, but instead it is:\n{}", op, what, fmt(v)))
+    fail(format!("The argument of {} should be a {}, but instead it is:\n{}", op, what, pfmt(v)))
 }
 fn tuple_of(v: Vec<Value>) -> Value {
     if v.is_empty() { empty_tuple() } else { Value::Tuple(TupleV::rc(v)) }
@@ -146,7 +147,7 @@ pub fn counterexample(states: Vec<Value>, actions: Vec<Value>) -> R<Value> {
 
 fn bag_pairs<'a>(b: &'a Value, op: &str) -> R<(std::borrow::Cow<'a, [Value]>, &'a [Value])> {
     if !is_fcn(b) {
-        return fail(format!("Attempted to apply {} to the non-bag value:\n{}", op, fmt(b)));
+        return fail(format!("Attempted to apply {} to the non-bag value:\n{}", op, pfmt(b)));
     }
     Ok((domain_elems(b)?, fcn_values(b)?))
 }
@@ -239,7 +240,7 @@ fn finite_set<'a>(v: &'a Value, op: &str, i: usize, what: &str) -> R<&'a Rc<SetV
             return Ok(s);
         }
     }
-    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, fmt(v)))
+    fail(format!("The {} argument of {} should be a {}, but instead it is:\n{}", ORD[i], op, what, pfmt(v)))
 }
 fn card_of(x: &SetV) -> R<i64> {
     if known_empty(x)? { Ok(0) } else { x.size() }
@@ -492,7 +493,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             return fail("The second argument of \\div is 0.".into());
         }
         let q = x / y;
-        Ok(Value::Int(if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }))
+        check_int(if x % y != 0 && ((x < 0) != (y < 0)) { q - 1 } else { q }, || format!("{} \\div {}", x, y))
     });
     m.op("%", 2, |_, a| {
         let (x, y) = (int(&a[0], "%", 0)?, int(&a[1], "%", 1)?);
@@ -586,7 +587,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             return fail(format!(
                 "The {} argument of SubSeq must be in the domain of its first argument:\n{}\n, but instead it is\n{}",
                 if m < 1 { "second" } else { "third" },
-                fmt(&a[0]),
+                pfmt(&a[0]),
                 if m < 1 { m } else { n }
             ));
         }
@@ -599,7 +600,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             match ev.apply_op(&a[1], std::slice::from_ref(x))? {
                 Value::Bool(true) => out.push(x.clone()),
                 Value::Bool(false) => {}
-                r => return fail(format!("The second argument of SelectSeq must return a boolean, but it returned:\n{}", fmt(&r))),
+                r => return fail(format!("The second argument of SelectSeq must return a boolean, but it returned:\n{}", pfmt(&r))),
             }
         }
         Ok(Value::Tuple(TupleV::rc(out)))
@@ -626,17 +627,17 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
 
     let mut m = MB::new("TLC", &[]);
     m.op("Print", 2, |_, a| {
-        print(&format!("{}  {}", fmt_checked(&a[0])?, fmt_checked(&a[1])?));
+        print(&format!("{}  {}", ppr(&fmt_checked(&a[0])?), ppr(&fmt_checked(&a[1])?)));
         Ok(a[1].clone())
     });
     m.op("PrintT", 1, |_, a| {
-        print(&fmt_checked(&a[0])?);
+        print(&ppr(&fmt_checked(&a[0])?));
         Ok(Value::Bool(true))
     });
     m.op("Assert", 2, |_, a| match &a[0] {
         Value::Bool(true) => Ok(Value::Bool(true)),
-        Value::Bool(false) => err("assert", format!("The first argument of Assert evaluated to FALSE; the second argument was:\n{}", fmt(&a[1]))),
-        v => fail(format!("The first argument of Assert should be a boolean, but instead it is:\n{}", fmt(v))),
+        Value::Bool(false) => err("assert", format!("The first argument of Assert evaluated to FALSE; the second argument was:\n{}", pfmt(&a[1]))),
+        v => fail(format!("The first argument of Assert should be a boolean, but instead it is:\n{}", pfmt(v))),
     });
     m.op("JavaTime", 0, |ev, _| {
         let s = (ev.host.borrow().now_ms() / 1000.0).floor() as i64;
@@ -702,10 +703,10 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op(":>", 2, |_, a| Ok(make_fcn(std::slice::from_ref(&a[0]), vec![a[1].clone()])));
     m.op("@@", 2, |_, a| {
         if !is_fcn(&a[0]) {
-            return fail(format!("The first argument of @@ should be a function, but instead it is:\n{}", fmt(&a[0])));
+            return fail(format!("The first argument of @@ should be a function, but instead it is:\n{}", pfmt(&a[0])));
         }
         if !is_fcn(&a[1]) {
-            return fail(format!("The second argument of @@ should be a function, but instead it is:\n{}", fmt(&a[1])));
+            return fail(format!("The second argument of @@ should be a function, but instead it is:\n{}", pfmt(&a[1])));
         }
         let (d0, v0, d1, v1) = (domain_elems(&a[0])?, fcn_values(&a[0])?, domain_elems(&a[1])?, fcn_values(&a[1])?);
         if d1.is_empty() {
@@ -890,7 +891,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     // the states of a counterexample, a set of <<position, state>>, as the function position -> state
     m.op("ToTrace", 1, |ev, a| {
-        let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", fmt(&a[0])));
+        let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", pfmt(&a[0])));
         let states = match unlazy(ev, &a[0])? {
             Value::Record(r) => match r.get(str_id("state")) {
                 Some(Value::Set(s)) => s.clone(),
@@ -1028,7 +1029,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("RandomSubset", 2, |ev, a| {
         let k = match &a[0] {
             Value::Int(k) => *k,
-            v => return fail(format!("The first argument of RandomSubset should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The first argument of RandomSubset should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let x = finite_set(&a[1], "RandomSubset", 1, "a finite set")?;
         if k < 0 {
@@ -1039,31 +1040,31 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     m.op("RandomSetOfSubsets", 3, |ev, a| {
         let k = match &a[0] {
             Value::Int(k) if *k >= 0 => *k,
-            v => return fail(format!("The first argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The first argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let n1 = match &a[1] {
             Value::Int(k) if *k >= 0 => *k,
-            v => return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let x = finite_set(&a[2], "RandomSetOfSubsets", 2, "finite set")?;
         let n = card_of(x)?;
         too_many_picks(k, n, "RandomSetOfSubsets")?;
         if n < n1 {
-            return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer in range 0..Cardinality(S), but instead it is:\n{}", fmt(&a[1])));
+            return fail(format!("The second argument of RandomSetOfSubsets should be a nonnegative integer in range 0..Cardinality(S), but instead it is:\n{}", pfmt(&a[1])));
         }
         random_set_of_subsets(ev, k, if n == 0 { 0.0 } else { n1 as f64 / n as f64 }, x)
     });
     m.op("RandomSubsetSet", 3, |ev, a| {
         let k = match &a[0] {
             Value::Int(k) if *k >= 0 => *k,
-            v => return fail(format!("The first argument of RandomSubsetSetProbability should be a nonnegative integer, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The first argument of RandomSubsetSetProbability should be a nonnegative integer, but instead it is:\n{}", pfmt(v))),
         };
         let p = match &a[1] {
             Value::Str(s) => string(*s).trim().parse::<f64>().unwrap_or(f64::NAN),
-            v => return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal representing a probability, but instead it is:\n{}", fmt(v))),
+            v => return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal representing a probability, but instead it is:\n{}", pfmt(v))),
         };
         if p.is_nan() || !(0.0..=1.0).contains(&p) {
-            return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal does not represent a parsable probability, but instead it is:\n{}", fmt(&a[1])));
+            return fail(format!("The second argument of RandomSubsetSetProbability should be a string literal does not represent a parsable probability, but instead it is:\n{}", pfmt(&a[1])));
         }
         let x = finite_set(&a[2], "RandomSubsetSetProbability", 2, "finite set")?;
         too_many_picks(k, card_of(x)?, "RandomSubsetSetProbability")?;

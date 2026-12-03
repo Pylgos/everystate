@@ -4,8 +4,13 @@ use std::rc::Rc;
 
 pub trait Host {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String>;
+    /// (An error is the path and, in parentheses, the system's words for it, as Java's
+    /// FileNotFoundException has them: "d/f (No such file or directory)".)
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String>;
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String>;
+    /// Makes the directory a file is to be written in, for the writers that do so in TLC (the Json and
+    /// CBOR modules); the others fail in a directory that is not there.
+    fn make_parent(&self, _path: &str) {}
     fn exists(&self, path: &str) -> bool;
     fn env(&self) -> Vec<(String, String)>;
     /// Runs a command; returns (exit value, stdout, stderr).
@@ -68,6 +73,16 @@ pub fn timestamp(ms: f64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
+/// The system's words for an error, without Rust's " (os error 2)".
+#[cfg(not(target_arch = "wasm32"))]
+fn os_words(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" (os error ") {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct NativeHost;
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,21 +91,18 @@ impl Host for NativeHost {
         std::fs::read(path).map_err(|e| format!("{} ({})", path, e))
     }
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
-        if let Some(p) = std::path::Path::new(path).parent() {
-            if !p.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(p);
-            }
-        }
-        std::fs::write(path, data).map_err(|e| format!("{} ({})", path, e))
+        std::fs::write(path, data).map_err(|e| format!("{} ({})", path, os_words(&e)))
     }
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         use std::io::Write;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(data)).map_err(|e| format!("{} ({})", path, os_words(&e)))
+    }
+    fn make_parent(&self, path: &str) {
         if let Some(p) = std::path::Path::new(path).parent() {
             if !p.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(p);
             }
         }
-        std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(data)).map_err(|e| format!("{} ({})", path, e))
     }
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
