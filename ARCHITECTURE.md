@@ -482,6 +482,47 @@ So unless something else will read the states, the search does not keep them (`C
   (constraints, action constraints, then the fingerprint). `test/cli.test.ts` compares rebuilt traces
   with those of a search that keeps every state.
 
+## An expression that cannot be evaluated
+
+TLC has no table of exit statuses for the places an evaluation can fail in: the status and the counts
+come out of what it does after the error, and `Checker` does the same (TLC: `Worker.run`,
+`ModelChecker.doNext` and `doInit`, `AbstractChecker.setErrState`).
+
+- **Kinds of error** (`TlaError.kind`). `"module"`: raised by an operator of a standard or community
+  module (TLC's `EvalException`; `stdlib::fail`, `community::fail`), printed as it is. `"assert"`:
+  `Assert`. `"stack"` and `"deep"`: where TLC's stack overflows. Anything else (`"eval"`) is TLC's
+  general error, printed inside "TLC threw an unexpected exception". An arithmetic operator given
+  something that is not a number is general, as in TLC, whose typed Java method cannot be called.
+  So is every failure of a Java method that is not the module's own error (`TLCGet` of an unknown
+  name, `RandomElement({})`, the Json, SVG, Bitwise and IOUtils operators): those sites raise a
+  general error, or turn the module's into one with `intern::general`. Which is which was found by
+  running TLC on each operator, not read from our text for the error.
+- **The successors found before the error count.** TLC's worker handles each successor as the action
+  yields it, so `Checker::search` keeps the successors of the actions before the failing one and
+  runs the loop body on them (on values: `late`), then reports the error. A successor with an
+  undefined variable ends the run the same way, and is itself counted as generated.
+- **The first report** (`Checker::failed`) gives the message, the behaviour and a first exit status:
+  255, 14 for `Assert`, 76 for an invariant and 13 for an action property that cannot be evaluated.
+- **The second pass** (`second_pass`). TLC then expands the state once more to print the call stack
+  (`doNext` with a `CallStackTool`): every successor of an action is generated before any is looked
+  at, nothing is reported, and a state not seen before is added to the fingerprint set and the queue.
+  So the counts grow by what this pass finds (`second_look`: constraints, action constraints,
+  fingerprint, invariants, action properties, in that order). If it meets the error again, the exit
+  status is that of the error thrown: 14 for `Assert`, 255 for another module error, 75 otherwise.
+  If it ends first (at a violation, say), the status of the first report stays. A stack overflow has
+  no second pass. `CheckResult.exit` carries the status to `cli::exit_of`.
+- **Initial states.** TLC goes through them a second time as well, and there the error always comes
+  again: 75, and the state is printed after "While working on the initial state:" (`init_failed`).
+- **A predicate of a temporal property** is evaluated by TLC while it searches, when a state has
+  been expanded. The check of the recorded graph meets the error later, so
+  `Liveness::first_failure` finds the state TLC would have stopped at and `Checker::live_failed`
+  gives the counts the search had then (255, or 14 for `Assert`; no second pass). TLC asks whether a
+  state is consistent with a particle of the tableau one predicate after the other, up to the first
+  that is false, the initial particles for an initial state and all of them for a successor;
+  `Part::asked` has the predicates in the order of the formula, which is TLC's as far as it is known.
+- **Not modelled**: when TLC's second pass over the initial states fails inside a value's own code
+  (a tuple applied outside its domain, a stack overflow) it goes on and counts every initial state.
+
 ## Trace, CounterExample and the postconditions
 
 `TLCExt!Trace` is the behaviour from an initial state to the state the evaluator is in, a sequence of
@@ -634,6 +675,8 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
 - **The loop body of `Checker::search`** (constraints, fingerprint, invariants, action properties, the
   order of `TLCGet("level")` updates) and `par::expand` / `par::expand_init`: they are two copies of the
   same steps and must stay in step.
+- **What the search does with a successor** and `Checker::second_look`, which does the same without
+  reporting or storing anything, for the counts TLC has after an evaluation error.
 - **The invariants of a state**: a compiled invariant is right only where those before it hold, so
   nothing runs one by itself: the search and the workers call `Checker::broken_invariant` (see "Compiled
   plans").

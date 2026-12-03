@@ -85,7 +85,7 @@ test('sqlite file: the regression cases give what memory gives, and what TLC giv
       assert.equal(scrub(sql.stdout), scrub(mem.stdout), c.name);
       assert.equal(sql.status, mem.status, c.name);
       if (json.length) continue;
-      const g = /(\d+) states generated, (\d+) distinct/.exec(sql.stdout);
+      const g = /^(\d+) states generated, (\d+) distinct/m.exec(sql.stdout);
       assert.deepEqual({ exit: sql.status, generated: g ? +g[1] : null, distinct: g ? +g[2] : null }, expected[c.name], c.name);
     }
     fs.rmSync(d, { recursive: true });

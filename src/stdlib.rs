@@ -12,11 +12,15 @@ use std::rc::Rc;
 
 const ORD: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
 fn fail<T>(msg: String) -> R<T> {
-    eval_err(msg)
+    // (TLC's report of a Java method that failed in another way is a general error)
+    if msg.starts_with("Attempted to apply the operator overridden by the Java method") { eval_err(msg) } else { module_err(msg) }
 }
 fn int(v: &Value, op: &str, i: usize) -> R<i64> {
     match v {
         Value::Int(x) => Ok(*x),
+        // (TLC's methods for these take integers: another value fails to be one before the method is
+        // entered, which is a general error and not the module's)
+        _ if matches!(op, "+" | "-" | "*" | "^" | ".." | "\\div" | "%" | "-.") => eval_err(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, pfmt(v))),
         _ => fail(format!("The {} argument of {} should be an integer, but instead it is:\n{}", ORD[i], op, pfmt(v))),
     }
 }
@@ -608,7 +612,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     let sequences = m.done();
 
     let mut m = MB::new("FiniteSets", &[]);
-    m.op("IsFiniteSet", 1, |_, a| Ok(Value::Bool(set(&a[0], "IsFiniteSet", 0)?.finite())));
+    m.op("IsFiniteSet", 1, |_, a| Ok(Value::Bool(general(set(&a[0], "IsFiniteSet", 0))?.finite())));
     m.op("Cardinality", 1, |_, a| {
         let s = set(&a[0], "Cardinality", 0)?;
         if !s.finite() {
@@ -659,7 +663,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             if key.starts_with("s:") {
                 return match ev.registers.borrow().get(&RegKey::Str(*k)) {
                     Some(v) => Ok(v.clone()),
-                    None => fail(format!("TLCGet({}) was undefined.", key)),
+                    None => eval_err(format!("TLCGet({}) was undefined.", key)),
                 };
             }
             if &*key == "all" || &*key == "all:named" {
@@ -675,13 +679,13 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             }
             return match tlc_get(ev, &key) {
                 Some(v) => Ok(v),
-                None => fail(format!("TLCGet({}) is not supported.", fmt(&a[0]))),
+                None => eval_err(format!("TLCGet({}) is not supported.", fmt(&a[0]))),
             };
         }
         worker_impure("TLCGet");
-        match ev.registers.borrow().get(&reg_key(&a[0], "TLCGet")?) {
+        match ev.registers.borrow().get(&general(reg_key(&a[0], "TLCGet"))?) {
             Some(v) => Ok(v.clone()),
-            None => fail(format!("TLCGet({}) was undefined.", fmt(&a[0]))),
+            None => eval_err(format!("TLCGet({}) was undefined.", fmt(&a[0]))),
         }
     });
     m.op("TLCSet", 2, |ev, a| {
@@ -776,13 +780,13 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if let Some((b, k)) = x.walked()? {
             let n = x.size()? as u64;
             if n == 0 {
-                return fail("Attempted to apply RandomElement to the empty set.".into());
+                return eval_err("Attempted to apply RandomElement to the empty set.".into());
             }
             return Ok(SetV::walked_at(b, k, ((ev.random() * n as f64) as u64).min(n - 1)));
         }
         let s = x.elems()?;
         if s.is_empty() {
-            return fail("Attempted to apply RandomElement to the empty set.".into());
+            return eval_err("Attempted to apply RandomElement to the empty set.".into());
         }
         Ok(s[((ev.random() * s.len() as f64) as usize).min(s.len() - 1)].clone())
     });
@@ -804,7 +808,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         match ev.unthunk(&a[1]) {
             Ok(_) => Ok(Value::Bool(false)),
             Err(e) => match &*e {
-                Fail::Tla(t) if t.kind == "eval" || t.kind == "assert" => {
+                Fail::Tla(t) if matches!(t.kind, "eval" | "deep" | "module" | "assert") => {
                     if let Value::Str(s) = &expected {
                         if *string(*s) == t.msg {
                             return Ok(Value::Bool(true));
@@ -976,7 +980,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Ok(Value::Bool(true))
     });
     m.op("SubBag", 1, |_, a| {
-        let (d, v) = bag_pairs(&a[0], "SubBag")?;
+        let (d, v) = general(bag_pairs(&a[0], "SubBag"))?;
         let mut out: Vec<Value> = vec![];
         let mut cur: Vec<(Value, i64)> = vec![];
         fn rec(d: &[Value], v: &[Value], i: usize, cur: &mut Vec<(Value, i64)>, out: &mut Vec<Value>) -> R<()> {
@@ -1208,11 +1212,11 @@ fn expect_bool(v: Value, i: usize, op: &str, what: &str, test: &Value) -> R<bool
 fn read_text(path: &str) -> R<String> {
     let h = crate::eval::ev().host.borrow().clone();
     if !h.exists(path) {
-        return fail(format!("{} (No such file or directory)", path));
+        return eval_err(format!("{} (No such file or directory)", path));
     }
     match h.read_file(path) {
         Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
-        Err(e) => fail(e),
+        Err(e) => eval_err(e),
     }
 }
 
@@ -1226,7 +1230,7 @@ impl JsonReader {
         JsonReader { s: s.chars().collect(), i: 0 }
     }
     fn err<T>(&self, msg: &str) -> R<T> {
-        fail(format!("Malformed JSON: {} at offset {}", msg, self.i))
+        eval_err(format!("Malformed JSON: {} at offset {}", msg, self.i))
     }
     fn at(&self) -> Option<char> {
         self.s.get(self.i).copied()
@@ -1419,7 +1423,7 @@ fn overrides() -> Vec<Ov> {
     // FoldSet(op, base, set): op(element, accumulator), elements in normalized order.
     v.push(("FiniteSetsExt", "FoldSet", 0b1, false, |ev, a| {
         let mut acc = a[1].clone();
-        for x in set(&a[2], "FoldSet", 2)?.elems()? {
+        for x in general(set(&a[2], "FoldSet", 2))?.elems()? {
             acc = ev.apply_op(&a[0], &[x.clone(), acc])?;
         }
         Ok(acc)
@@ -1439,7 +1443,7 @@ fn overrides() -> Vec<Ov> {
     }));
     v.push(("FiniteSetsExt", "SumSet", 0, false, |_, a| {
         let mut x: i64 = 0;
-        for y in set(&a[0], "SumSet", 0)?.elems()? {
+        for y in general(set(&a[0], "SumSet", 0))?.elems()? {
             let yi = int(y, "+", 0)?;
             let r = x + yi;
             if r > 2147483647 || r < -2147483648 {
@@ -1451,7 +1455,7 @@ fn overrides() -> Vec<Ov> {
     }));
     v.push(("FiniteSetsExt", "ProductSet", 0, false, |_, a| {
         let mut x: i64 = 1;
-        for y in set(&a[0], "ProductSet", 0)?.elems()? {
+        for y in general(set(&a[0], "ProductSet", 0))?.elems()? {
             let yi = int(y, "*", 0)?;
             let r = x.saturating_mul(yi);
             if r > 2147483647 || r < -2147483648 {
@@ -1464,7 +1468,7 @@ fn overrides() -> Vec<Ov> {
     v.push(("FiniteSetsExt", "Max", 0, false, |_, a| {
         let e = set(&a[0], "Max", 0)?.elems()?;
         if e.is_empty() {
-            return fail(NO_CHOICE.into());
+            return eval_err(NO_CHOICE.into());
         }
         let mut x = int(&e[0], ">=", 0)?;
         for y in e {
@@ -1475,7 +1479,7 @@ fn overrides() -> Vec<Ov> {
     v.push(("FiniteSetsExt", "Min", 0, false, |_, a| {
         let e = set(&a[0], "Min", 0)?.elems()?;
         if e.is_empty() {
-            return fail(NO_CHOICE.into());
+            return eval_err(NO_CHOICE.into());
         }
         let mut x = int(&e[0], "=<", 0)?;
         for y in e {
@@ -1792,14 +1796,14 @@ fn overrides() -> Vec<Ov> {
     v.push(("Json", "JsonDeserialize", 0, false, |_, a| {
         let path = match &a[0] {
             Value::Str(s) => string(*s),
-            x => return arg_err(0, "JsonDeserialize", "string", x),
+            x => return general(arg_err(0, "JsonDeserialize", "string", x)),
         };
         JsonReader::new(&read_text(&path)?).document()
     }));
     v.push(("Json", "ndJsonDeserialize", 0, false, |_, a| {
         let path = match &a[0] {
             Value::Str(s) => string(*s),
-            x => return arg_err(0, "ndJsonDeserialize", "string", x),
+            x => return general(arg_err(0, "ndJsonDeserialize", "string", x)),
         };
         let text = read_text(&path)?;
         let mut out = vec![];
@@ -1815,7 +1819,7 @@ fn overrides() -> Vec<Ov> {
     v.push(("VectorClocks", "CausalOrder", 0b1110, false, |ev, a| {
         let log = match &a[0] {
             Value::Tuple(t) => t,
-            x => return arg_err(0, "CausalOrder", "sequence", x),
+            x => return general(arg_err(0, "CausalOrder", "sequence", x)),
         };
         struct GN {
             value: Value,
@@ -1833,7 +1837,7 @@ fn overrides() -> Vec<Ov> {
             let time = ev.apply_fcn(&clock, &node_id, None)?;
             let hosts = match ev.apply_op(&a[3], std::slice::from_ref(&clock))? {
                 Value::Set(s) => s.elems()?.to_vec(),
-                x => return arg_err(3, "CausalOrder", "set", &x),
+                x => return general(arg_err(3, "CausalOrder", "set", &x)),
             };
             let k = fmt(&node_id);
             let idx = match keys.iter().position(|x| *x == k) {
@@ -1864,16 +1868,16 @@ fn overrides() -> Vec<Ov> {
                         Some(i) => i,
                         None => {
                             if compare(&Value::Int(0), &time)? == Ordering::Less {
-                                return fail(format!("CausalOrder: the log has no events of node {}, but a vector clock refers to its event {}.", fmt(other), fmt(&time)));
+                                return eval_err(format!("CausalOrder: the log has no events of node {}, but a vector clock refers to its event {}.", fmt(other), fmt(&time)));
                             }
                             continue;
                         }
                     };
                     if compare(&global[oi], &time)? == Ordering::Less {
                         global[oi] = time.clone();
-                        let pos = int(&time, "CausalOrder", 0)? - 1;
+                        let pos = general(int(&time, "CausalOrder", 0))? - 1;
                         if pos < 0 || pos as usize >= lists[oi].len() {
-                            return fail(format!("CausalOrder: the log lacks event {} of node {} (vector clocks must be continuous).", fmt(&time), fmt(other)));
+                            return eval_err(format!("CausalOrder: the log lacks event {} of node {} (vector clocks must be continuous).", fmt(&time), fmt(other)));
                         }
                         let parent = (oi, pos as usize);
                         if !lists[h][gi].parents.contains(&parent) {
