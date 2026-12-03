@@ -839,9 +839,19 @@ pub struct Checker<'a> {
     /// `lean`: the fingerprint of every state, by which `rebuild_trace` knows a state again. (The
     /// fingerprint set then holds no ids: see `FpSet`.)
     pub(crate) fp_of: Vec<u64>,
+    /// A model that uses `Trace`: every state the search has numbered, with its parent, where the
+    /// evaluator can read them (`Evaluator::trace`). Such a model keeps its states and is searched by
+    /// one worker, on values: `Trace` may be asked for in any state, and its value is the order of
+    /// the search.
+    tlog: Option<Rc<TraceLog>>,
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
+
+/// Everything of a model but its actions that is evaluated on the states of the search.
+fn preds_of(m: &Model) -> Vec<&Pred> {
+    m.inits.iter().chain(&m.invariants).chain(&m.implied_inits).chain(&m.implied_actions).chain(&m.constraints).chain(&m.action_constraints).chain(&m.fairness).chain(&m.live_props).chain(&m.view).collect()
+}
 
 /// The state store could not take a state: the search stops with what the provider said.
 #[cold]
@@ -935,6 +945,10 @@ impl<'a> Checker<'a> {
             inv_memo: Default::default(),
             inv_need: Default::default(),
             fp_of: vec![],
+            tlog: {
+                let preds = preds_of(model);
+                (preds.iter().any(|p| crate::compile::reads_trace(p.e, &p.ctx)) || model.actions.iter().any(|a| crate::compile::reads_trace(a.e, &a.ctx))).then(Default::default)
+            },
             level_end: usize::MAX,
             last_progress: 0.0,
             t_start: 0.0,
@@ -990,6 +1004,26 @@ impl<'a> Checker<'a> {
     pub(crate) fn set_level(&mut self, l: u32) {
         self.cur_level = l;
         self.ev.stats.level.set(l as i64);
+    }
+    /// The model uses `Trace` (see `tlog`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn reads_trace(&self) -> bool {
+        self.tlog.is_some()
+    }
+    /// A new state has its number: `Trace` may be asked for in it.
+    #[inline]
+    fn log_state(&self, parent: u32, s: &StateRef) {
+        if let Some(log) = &self.tlog {
+            log.push(parent, s);
+        }
+    }
+    /// What is evaluated next is evaluated in `s`, which is state `id`, or in a successor of it:
+    /// `Trace` is the behaviour by which the search reached state `id`.
+    #[inline]
+    pub(crate) fn trace_here(&self, id: usize, s: &StateRef) {
+        if let Some(log) = &self.tlog {
+            self.ev.trace_at.replace(TraceAt::At { log: log.clone(), id: id as u32, here: s.clone() });
+        }
     }
 
     /// `permute` with a memo: the same variable values (a set of messages, say) recur in many states, and
@@ -1620,6 +1654,7 @@ impl<'a> Checker<'a> {
                         self.states.push(s.clone());
                     }
                     self.parent.push(NO_PARENT);
+                    self.log_state(NO_PARENT, &s);
                     self.note_state(1, fp);
                     self.act.push(-1);
                     self.inits.push(nid as u32);
@@ -2059,6 +2094,7 @@ impl<'a> Checker<'a> {
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
         let mut r = self.search(events);
+        self.ev.trace_at.take();
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::finish(self);
         if self.lean {
@@ -2087,7 +2123,7 @@ impl<'a> Checker<'a> {
         let parallel = self.par.is_some();
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
-        self.idmode = self.is_flat() && !parallel && self.ext.is_none();
+        self.idmode = self.is_flat() && !parallel && self.ext.is_none() && self.tlog.is_none();
         self.rows = self.opts.record_graph && self.ext.is_none();
         let props = !m.implied_actions.is_empty();
         // (the steps of a trace are taken again only when that can have no effect, and the states are
@@ -2095,8 +2131,12 @@ impl<'a> Checker<'a> {
         self.lean = !self.opts.record_graph
             && !self.steps.keeps_real()
             && self.ext.is_none()
+            && self.tlog.is_none()
             && m.inits.iter().chain(&m.constraints).chain(&m.action_constraints).chain(&m.view).all(|p| crate::compile::same_again(p.e))
             && m.actions.iter().all(|a| crate::compile::same_again(a.e));
+        if self.tlog.is_some() {
+            self.ev.trace_at.replace(TraceAt::Init);
+        }
         if let Some(r) = self.compute_init(events) {
             return r;
         }
@@ -2187,6 +2227,11 @@ impl<'a> Checker<'a> {
             let lvl = self.level_of(sid);
             self.cur_level = lvl;
             self.sync_stats();
+            if let Some(log) = &self.tlog {
+                // (a state numbered without `log_state` would give every later one another's behaviour)
+                assert_eq!(log.len(), self.states.len(), "the states Trace reads");
+                self.trace_here(sid, &s);
+            }
             succs.clear();
             succ_act.clear();
             rows.clear();
@@ -2402,6 +2447,7 @@ impl<'a> Checker<'a> {
                                     self.states.push(t.clone());
                                 }
                                 self.parent.push(sid as u32);
+                                self.log_state(sid as u32, &t);
                                 self.note_state(lvl + 1, fp);
                                 self.act.push(ai as i32);
                                 if lvl + 1 > self.depth {

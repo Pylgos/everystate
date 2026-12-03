@@ -138,8 +138,9 @@ what `CHOOSE` picks (ARCHITECTURE.md, "One check per process").
 counts, depth, verdict and the counterexample are the same as with one worker. Operators whose
 effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
 IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly the run continues
-with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
-the WebAssembly build is single-threaded.
+with one worker and says so. A specification that reads `TLCExt!Trace` is searched by one worker
+throughout: the behaviour that leads to a state is the order of the search. Liveness checking,
+simulation and `conform` run on one thread, and the WebAssembly build is single-threaded.
 
 ## Keeping the states in SQLite
 
@@ -360,12 +361,14 @@ of a variable kept once, and a step of the graph is eight bytes. The check of th
 holds the product of the graph and the properties' automaton for one branch at a time, which is then
 the larger part. A model of 482,756 states with large states (vector clocks, a set of messages, a
 history per node) and two properties peaks at 160 MB with one worker and 236 MB with four; one of
-1,267,765 small states, 6.5 million steps and six branches at 662 MB and 727 MB.
+1,267,765 small states, 6.5 million steps and six branches at 662 MB and 727 MB. The states of a
+specification that reads `TLCExt!Trace` are kept in memory as well.
 
 ## Not supported
 
 A fingerprint set outside memory and continuing an interrupted check (the states themselves can be kept
-in SQLite, see above; the fingerprints, 24 to 48 bytes per state, cannot yet), Java module overrides, and TLAPS proof checking (proofs
+in SQLite, see above; the fingerprints, 24 to 48 bytes per state, cannot yet), Java module overrides, `TLCExt!Trace` in
+simulation (it is an error there; model checking has it), and TLAPS proof checking (proofs
 are parsed and skipped). Labels and subexpression selectors (`Op!lab(x)`, `Op!2`, `Op!<<`, `Op!@`, `Op!(x)`) work
 except in a few rare forms, which are reported as errors: a selector applied to an operator defined in a LET or
 in a standard module, the left operand of `a /\ b /\ c` written without parentheses, the argument tuple of

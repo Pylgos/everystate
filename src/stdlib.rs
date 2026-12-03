@@ -136,6 +136,14 @@ pub fn js_names(names: &[&str]) -> Vec<StrId> {
     names.iter().map(|n| str_id(n)).collect()
 }
 
+/// TLC's CounterExample value: the graph with these states, each <<position, state>>, and these steps,
+/// each <<state, action, state>>. (TLC meets the name `state` before `action`, in a module it always
+/// loads, so the fields are in that order unless the specification names them the other way round.)
+pub fn counterexample(states: Vec<Value>, actions: Vec<Value>) -> R<Value> {
+    let names = [str_id("state"), str_id("action")];
+    Ok(make_record(&names, vec![mk_set(states)?, mk_set(actions)?]))
+}
+
 fn bag_pairs<'a>(b: &'a Value, op: &str) -> R<(std::borrow::Cow<'a, [Value]>, &'a [Value])> {
     if !is_fcn(b) {
         return fail(format!("Attempted to apply {} to the non-bag value:\n{}", op, fmt(b)));
@@ -840,13 +848,29 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         h.value(&unlazy(ev, &a[0])?)?;
         Ok(Value::Int(h.finish() as i32 as i64))
     });
+    // The behaviour that leads to the state: it depends on the order of the search, and is never the
+    // same in two states.
     m.op("Trace", 0, |ev, _| {
-        ev.st_touch.set(ev.st_touch.get() + 1);
-        fail("Trace is not available in this context.".into())
+        if worker_impure("Trace") {
+            return impure_err();
+        }
+        if ev.prime_depth.get() > 0 {
+            ev.pr_touch.set(ev.pr_touch.get() + 1);
+        } else {
+            ev.st_touch.set(ev.st_touch.get() + 1);
+        }
+        ev.trace()
     });
-    // Without a violation the counterexample is the empty graph, as in TLC. (After a violation a
-    // postcondition is not evaluated yet, so no other value is ever asked for.)
-    m.op("CounterExample", 0, |_, _| Ok(make_record(&[str_id("action"), str_id("state")], vec![Value::Set(empty_set()), Value::Set(empty_set())])));
+    // In a postcondition after a violation, the behaviour that violates (liveness.rs); anywhere else
+    // the empty graph, as in TLC.
+    m.op("CounterExample", 0, |ev, _| {
+        ev.st_touch.set(ev.st_touch.get() + 1);
+        let ce = ev.counterexample.borrow().clone();
+        match ce {
+            Some(v) => Ok(v),
+            None => counterexample(vec![], vec![]),
+        }
+    });
     // the states of a counterexample, a set of <<position, state>>, as the function position -> state
     m.op("ToTrace", 1, |ev, a| {
         let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", fmt(&a[0])));

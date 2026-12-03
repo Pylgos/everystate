@@ -471,3 +471,151 @@ test('an invariant that names an earlier one is reported as when both are evalua
   }
   fs.rmSync(dir, { recursive: true });
 });
+
+// Issue 60. Every text below is what TLC prints for the same module and configuration.
+const p60 = async (body: string, cfg: string, args: string[] = [], env: Record<string, string> = {}, ext = '') => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-post-'));
+  fs.writeFileSync(path.join(dir, 'P.tla'), `---- MODULE P ----\nEXTENDS Naturals, Sequences, TLC, TLCExt${ext}\n${body}\n====\n`);
+  fs.writeFileSync(path.join(dir, 'P.cfg'), cfg);
+  const r = spawnSync(bin, [...args, 'P.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+  const file = (f: string) => fs.readFileSync(path.join(dir, f), 'utf8');
+  return { status: r.status, out: r.stdout, file, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
+};
+const TWO = "VARIABLES x, y\nInit == x \\in {0, 1} /\\ y = \"a\"\nNext == \\/ x < 5 /\\ x' = x + 1 /\\ y' = y\n        \\/ x < 5 /\\ x' = x + 2 /\\ y' = \"b\"\n";
+const LINE = "VARIABLES x, y\nInit == x = 0 /\\ y = \"a\"\nNext == x < 3 /\\ x' = x + 1 /\\ y' = y\nSpec == Init /\\ [][Next]_<<x, y>>\n";
+// a state of a counterexample with its position, and an action as TLC's record of it
+const S = "S(i, a, b) == <<i, [x |-> a, y |-> b]>>\nAt(n, l, c, d) == [name |-> n, location |-> [beginLine |-> l, beginColumn |-> c, endLine |-> l, endColumn |-> d, module |-> \"P\"]]\n";
+
+// TLC evaluates the POSTCONDITIONs also when the run ends with a violation, once it has printed it, and
+// TLCExt!CounterExample is then the behaviour: its states with their positions, its steps with their
+// actions, the step that closes a lasso (for stuttering: from the last state to itself). A postcondition
+// that does not hold is reported, and the exit status stays that of the violation.
+test('a postcondition is evaluated after a violation, with the behaviour as CounterExample', async () => {
+  const ring = "VARIABLES x, y\nInit == x = 0 /\\ y = \"a\"\nNext == \\/ x < 2 /\\ x' = x + 1 /\\ y' = y\n        \\/ x = 2 /\\ x' = 1 /\\ y' = \"b\"\nSpec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\n";
+  const INV = 'INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n';
+  const LIVE = 'SPECIFICATION Spec\nPROPERTY Prop\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n';
+  const false9 = 'Error: Postcondition Post at line 9, col 9 to line 9, col 91 of module P is false.\n';
+  const cases: [string, string, string, number, string[]][] = [
+    ['an invariant', TWO + S + "Inv == x < 4\nPost == PrintT(<<\"post\", Len(ToTrace(CounterExample)), CounterExample = [state |-> {S(1, 0, \"a\"), S(2, 2, \"b\"), S(3, 4, \"b\")},\n  action |-> {<<S(1, 0, \"a\"), At(\"Next\", 6, 12, 42), S(2, 2, \"b\")>>, <<S(2, 2, \"b\"), At(\"Next\", 6, 12, 42), S(3, 4, \"b\")>>}]>>)",
+      INV, 12, ['/\\ y = "b"\n\n<<"post", 3, TRUE>>\n8 states generated, 6 distinct states found, 2 states left on queue.\n']],
+    ['the example of the issue', "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == x < 2\nPost == PrintT(ToTrace(CounterExample)) /\\ Len(ToTrace(CounterExample)) = 3",
+      INV, 12, ['x = 2\n\n<<[x |-> 0], [x |-> 1], [x |-> 2]>>\n3 states generated, 3 distinct states found, 0 states left on queue.\n']],
+    ['a deadlock, and a postcondition that is false', "VARIABLES x, y\nInit == x = 0 /\\ y = \"a\"\nNext == x < 2 /\\ x' = x + 1 /\\ y' = y\nPost == Len(ToTrace(CounterExample)) = 17",
+      'INIT Init\nNEXT Next\nPOSTCONDITION Post\n', 11, ['/\\ y = "a"\n\nError: Postcondition Post at line 6, col 9 to line 6, col 41 of module P is false.\n3 states generated, 3 distinct states found, 0 states left on queue.\n']],
+    ['a postcondition that cannot be evaluated', TWO + "Inv == x < 4\nPost == Assert(Len(ToTrace(CounterExample)) = 17, \"no\")",
+      INV, 12, ['/\\ y = "b"\n\nError: Evaluating postcondition Post at line 8, col 9 to line 8, col 55 of module P failed.\nThe first argument of Assert evaluated to FALSE; the second argument was:\n"no"\n8 states generated']],
+    // an action with parameters has their values and names in its record
+    ['an action property', "VARIABLES x, y\nInit == x = 0 /\\ y = \"a\"\nA(i, j) == x < 3 /\\ x' = x + i /\\ y' = j\nNext == \\E i \\in {1, 2} : A(i, \"b\")\n" + S + "Prop == [][x' < 2]_<<x, y>>\nPost == PrintT(<<\"post\", CounterExample = [state |-> {S(1, 0, \"a\"), S(2, 2, \"b\")},\n  action |-> {<<S(1, 0, \"a\"), At(\"A\", 5, 12, 40) @@ [context |-> [i |-> 2, j |-> \"b\"], parameters |-> <<\"i\", \"j\">>], S(2, 2, \"b\")>>}]>>)",
+      'INIT Init\nNEXT Next\nPROPERTY Prop\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', 13, ['State 2: <A(2,"b") line 5, col 12 to line 5, col 40 of module P>\n/\\ x = 2\n/\\ y = "b"\n\n<<"post", TRUE>>\n3 states generated']],
+    // the states of a lasso are not what the ALIAS makes of them
+    ['a lasso', ring + S + "Prop == <>[](x = 2)\nShown == [x |-> x, twice |-> 2 * x]\nPost == PrintT(<<\"post\", CounterExample = [state |-> {S(1, 0, \"a\"), S(2, 1, \"a\"), S(3, 2, \"a\"), S(4, 1, \"b\"), S(5, 2, \"b\")},\n  action |-> {<<S(1, 0, \"a\"), At(\"Next\", 5, 12, 40), S(2, 1, \"a\")>>, <<S(2, 1, \"a\"), At(\"Next\", 5, 12, 40), S(3, 2, \"a\")>>, <<S(3, 2, \"a\"), At(\"Next\", 6, 12, 38), S(4, 1, \"b\")>>,\n    <<S(4, 1, \"b\"), At(\"Next\", 5, 12, 40), S(5, 2, \"b\")>>, <<S(5, 2, \"b\"), At(\"Next\", 6, 12, 38), S(4, 1, \"b\")>>}]>>)",
+      'SPECIFICATION Spec\nPROPERTY Prop\nALIAS Shown\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', 13, ['Back to state 4: <Next line 6, col 12 to line 6, col 38 of module P>\n\n<<"post", TRUE>>\nFinished checking temporal properties']],
+    ['stuttering', LINE + S + "Prop == <>(x = 3)\nPost == PrintT(<<\"post\", CounterExample = [state |-> {S(1, 0, \"a\"), S(2, 1, \"a\"), S(3, 2, \"a\")},\n  action |-> {<<S(1, 0, \"a\"), At(\"Next\", 5, 9, 37), S(2, 1, \"a\")>>, <<S(2, 1, \"a\"), At(\"Next\", 5, 9, 37), S(3, 2, \"a\")>>, <<S(3, 2, \"a\"), At(\"Next\", 5, 9, 37), S(3, 2, \"a\")>>}]>>)",
+      LIVE, 13, ['State 4: Stuttering\n<<"post", TRUE>>\nFinished checking temporal properties']],
+    ['stuttering in the initial state', "VARIABLES x, y\nInit == x = 0 /\\ y = \"a\"\nNext == x > 5 /\\ x' = x + 1 /\\ y' = y\nSpec == Init /\\ [][Next]_<<x, y>>\n" + S + "Prop == <>(x = 3)\nPost == PrintT(<<\"post\", CounterExample = [state |-> {S(1, 0, \"a\")},\n  action |-> {<<S(1, 0, \"a\"), [name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]], S(1, 0, \"a\")>>}]>>)",
+      LIVE, 13, ['State 2: Stuttering\n<<"post", TRUE>>\nFinished checking temporal properties']],
+    // ... nor is an initial state that violates
+    ['an initial state', TWO + S + "Inv == x < 1\nShown == [x |-> x, twice |-> 2 * x]\nPost == PrintT(<<\"post\", CounterExample = [state |-> {S(1, 1, \"a\")}, action |-> {}]>>)",
+      'INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Shown\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', 12, ['Error: Invariant Inv is violated by the initial state:\n/\\ x = 1\n', '\n\n<<"post", TRUE>>\n']],
+    // ... but the states of a behaviour that ended the search are
+    ['an ALIAS', TWO + "Inv == x < 4\nShown == [x |-> x, twice |-> 2 * x, next |-> x']\nPost == PrintT(<<\"post\", ToTrace(CounterExample) = <<[x |-> 0, twice |-> 0, next |-> 2], [x |-> 2, twice |-> 4, next |-> 4], [x |-> 4, twice |-> 8, next |-> 4]>> >>)",
+      'INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Shown\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', 12, ['/\\ next = 4\n\n<<"post", TRUE>>\n8 states generated']],
+    // a deadlock in the state that completes a temporal counterexample: both are reported, each with its postconditions
+    ['a deadlock and a temporal property', "VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ x' = x + 1 /\\ y' = y\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == [](x = 1 => [](x < 3))\nShown == [x |-> x, twice |-> 2 * x]\nPost == PrintT(<<\"post\", ToTrace(CounterExample)[4]>>) /\\ Len(ToTrace(CounterExample)) = 17",
+      'SPECIFICATION Spec\nPROPERTY Prop\nALIAS Shown\nPOSTCONDITION Post\n', 11, ['/\\ twice = 6\n\n<<"post", [x |-> 3, twice |-> 6]>>\n' + false9 + 'Error: Temporal propert', '/\\ twice = 6\n\n<<"post", [x |-> 3, twice |-> 6]>>\n' + false9 + '4 states generated']],
+  ];
+  for (const [name, body, cfg, status, texts] of cases) {
+    const r = await p60(body, cfg);
+    assert.equal(r.status, status, name + '\n' + r.out);
+    for (const t of texts) assert.ok(r.out.includes(t), name + '\n' + r.out);
+    r.done();
+  }
+});
+
+// The fields of CounterExample print as TLC prints them, `state` first: without a violation, and after one.
+// (TLC wraps the long value at 80 columns; the text is compared without the white space.)
+test('CounterExample prints its fields in the order of TLC', async () => {
+  const body = (limit: number) => `VARIABLE x\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1\nInv == x < ${limit}\nPost == PrintT(CounterExample)`;
+  const cfg = 'INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n';
+  const clean = await p60(body(2), cfg);
+  assert.equal(clean.status, 0, clean.out);
+  assert.ok(clean.out.includes('\n[state |-> {}, action |-> {}]\nModel checking completed. No error has been found.\n'), clean.out);
+  clean.done();
+  const bad = await p60(body(1), cfg);
+  assert.equal(bad.status, 12, bad.out);
+  const tlc = `[ state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>},
+  action |->
+      { << <<1, [x |-> 0]>>,
+           [ name |-> "Next",
+             location |->
+                 [ beginLine |-> 5,
+                   beginColumn |-> 9,
+                   endLine |-> 5,
+                   endColumn |-> 27,
+                   module |-> "P" ] ],
+           <<2, [x |-> 1]>> >> } ]`;
+  assert.ok(bad.out.replace(/\s/g, '').includes('x=1' + tlc.replace(/\s/g, '') + '2statesgenerated'), bad.out);
+  bad.done();
+});
+
+// In simulation TLC evaluates them after its statistics. With -json nothing is printed in between, and a
+// postcondition is evaluated for what it does: here it writes the counterexample to a file, as TLC does.
+test('a postcondition after a violation: in simulation, and with -json', async () => {
+  const sim = await p60("VARIABLES x, y\nInit == x = 0 /\\ y = \"a\"\nNext == x < 3 /\\ x' = x + 1 /\\ y' = y\nPost == PrintT(<<\"post\", Len(ToTrace(CounterExample))>>) /\\ Len(ToTrace(CounterExample)) = 17",
+    'INIT Init\nNEXT Next\nPOSTCONDITION Post\n', ['-simulate', 'num=2', '-depth', '8', '-seed', '1']);
+  assert.equal(sim.status, 11, sim.out);
+  assert.ok(sim.out.includes('Simulation using seed 1 and aril 0\n<<"post", 4>>\nError: Postcondition Post at line 6, col 9 to line 6, col 93 of module P is false.\nProgress: '), sim.out);
+  sim.done();
+  for (const args of [[], ['-json']]) {
+    const r = await p60("VARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 2\nPost == JsonSerialize(\"ce.json\", ToTrace(CounterExample))", 'INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', args, {}, ', Json');
+    assert.equal(r.status, 12, r.out);
+    assert.equal(r.file('ce.json').trim(), '[{"x":0},{"x":1},{"x":2}]', args.join(' '));
+    if (args.length) assert.equal(JSON.parse(r.out).status, 'invariant');
+    r.done();
+  }
+});
+
+// TLCExt!Trace in an ALIAS is the behaviour up to the state that is printed. (In a lasso TLC ends it one
+// state early for the states before the one where the cycle starts: here that is the last state.)
+test('Trace in an ALIAS is the behaviour up to the state', async () => {
+  const r = await p60("VARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 2\nShown == [x |-> x, len |-> Len(Trace), tr |-> Trace]", 'INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Shown\nCHECK_DEADLOCK FALSE\n');
+  assert.equal(r.status, 12, r.out);
+  assert.ok(r.out.includes('State 1: <Initial predicate>\n/\\ x = 0\n/\\ len = 1\n/\\ tr = <<[x |-> 0]>>\n\nState 2: <Next line 5, col 9 to line 5, col 27 of module P>\n/\\ x = 1\n/\\ len = 2\n/\\ tr = <<[x |-> 0], [x |-> 1]>>\n\nState 3: <Next line 5, col 9 to line 5, col 27 of module P>\n/\\ x = 2\n/\\ len = 3\n/\\ tr = <<[x |-> 0], [x |-> 1], [x |-> 2]>>\n\n3 states generated'), r.out);
+  r.done();
+  const l = await p60(LINE + "Prop == <>(x = 3)\nShown == [x |-> x, len |-> Len(Trace)]", 'SPECIFICATION Spec\nPROPERTY Prop\nALIAS Shown\nCHECK_DEADLOCK FALSE\n');
+  assert.equal(l.status, 13, l.out);
+  for (const t of ['/\\ x = 0\n/\\ len = 0\n', '/\\ x = 1\n/\\ len = 1\n', '/\\ x = 2\n/\\ len = 3\n\nState 4: Stuttering\n']) assert.ok(l.out.includes(t), l.out);
+  l.done();
+});
+
+// Where no behaviour leads to the state (a postcondition, an assumption), TLC fails with these words.
+test('Trace where there is no state is the error TLC reports', async () => {
+  const why = 'failed.\nAttempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.TupleValue tlc2.module.TLCExt.getTrace(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel) throws java.io.IOException,\nbut it produced the following error:\nIn evaluating TLCExt!Trace, the state is not completely specified yet (variables x, y undefined).\n';
+  const small = TWO.replaceAll('x < 5', 'x < 2');
+  const post = await p60(small + 'Post == Len(Trace) = 1', 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n');
+  assert.equal(post.status, 10, post.out);
+  assert.ok(post.out.includes('Error: Evaluating postcondition Post at line 7, col 9 to line 7, col 22 of module P ' + why + '6 states generated, 5 distinct states found, 0 states left on queue.\n'), post.out);
+  post.done();
+  const assume = await p60(small + 'ASSUME Len(Trace) = 1', 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n');
+  assert.equal(assume.status, 10, assume.out);
+  assert.ok(assume.out.includes('Error: Evaluating assumption line 7, col 8 to line 7, col 21 of module P ' + why), assume.out);
+  assume.done();
+});
+
+// The value of Trace is the order of the search, and it may be asked for in any state: such a model is
+// searched by one worker, which says so when a level would have gone to the others, and the result is
+// that of one worker. (The invariant fails unless every state has the behaviour the search found to it.)
+test('a specification that reads Trace is searched by one worker', async () => {
+  const body = TWO.replaceAll('x < 5', 'x < 40') + "Inv == Trace[Len(Trace)] = [x |-> x, y |-> y] /\\ (Len(Trace) > 1 => Trace[Len(Trace) - 1].x \\in {x - 1, x - 2})";
+  const cfg = 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n';
+  const one = await p60(body, cfg);
+  const four = await p60(body, cfg, ['-workers', '4'], { EVERYSTATE_PAR_MIN: '1' });
+  const counts = (out: string) => /\d+ states generated, \d+ distinct states found, \d+ states left on queue\./.exec(out)?.[0];
+  assert.deepEqual([one.status, four.status], [0, 0], one.out + four.out);
+  assert.ok(counts(one.out));
+  assert.equal(counts(four.out), counts(one.out));
+  assert.ok(four.out.includes('The search continues with 1 worker instead of 4: the specification reads Trace.\n'), four.out);
+  one.done();
+  four.done();
+});

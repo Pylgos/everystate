@@ -549,6 +549,83 @@ fn impure(n: N, seen: &mut HashSet<usize>) -> bool {
 pub(crate) fn may_have_effect(n: N) -> bool {
     impure(n, &mut HashSet::new())
 }
+/// May evaluating `n` in `ctx` reach TLCExt!Trace? It follows definitions, the substitutions of
+/// instances and what the names of the context stand for. (The search keeps what `Trace` reads only
+/// for a model where this holds: `Checker::tlog`.)
+pub(crate) fn reads_trace(n: N, ctx: &C) -> bool {
+    fn def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
+        let d = d.over.get().unwrap_or(d);
+        if !seen.insert(d as *const Def as usize) {
+            return false;
+        }
+        if d.builtin.get().is_some() {
+            return name_str(d.module).as_ref() == "TLCExt" && name_str(d.name).as_ref() == "Trace";
+        }
+        if let Some(inst) = &d.inst {
+            return def(inst.orig, seen) || inst.substs.iter().any(|s| node(s.e, seen));
+        }
+        d.body.get().is_some_and(|b| node(b, seen))
+    }
+    fn node(n: N, seen: &mut HashSet<usize>) -> bool {
+        match &n.e {
+            E::App { r, .. } => {
+                let d = match r.get() {
+                    Res::Def(d) => Some(d),
+                    // a constant the configuration replaces by a definition
+                    Res::Decl(d) => d.subst.get(),
+                    _ => None,
+                };
+                if d.is_some_and(|d| def(d, seen)) {
+                    return true;
+                }
+            }
+            E::Let { defs, .. } => {
+                // (an operator of a LET instance is a local name where it is used)
+                for d in defs.iter() {
+                    if let LetDef::Inst(i) = d {
+                        if i.inst_defs.get().is_some_and(|ds| ds.iter().any(|d| def(d, seen))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut hit = false;
+        for_children(n, &mut |c| hit = hit || node(c, seen));
+        hit
+    }
+    fn value(v: &Value, seen: &mut HashSet<usize>) -> bool {
+        match v {
+            Value::Thunk(lz) => seen.insert(Rc::as_ptr(lz) as usize) && (node(lz.e, seen) || context(&lz.ctx, seen)),
+            Value::Closure(c) => seen.insert(Rc::as_ptr(c) as usize) && (node(c.body, seen) || context(&c.ctx, seen)),
+            Value::DefRef(d) => def(d.def, seen) || context(&d.base, seen),
+            Value::LazyFcn(f) => seen.insert(Rc::as_ptr(f) as usize) && (node(f.node, seen) || context(&f.ctx, seen)),
+            _ => false,
+        }
+    }
+    fn context(ctx: &C, seen: &mut HashSet<usize>) -> bool {
+        let mut c = ctx.as_ref();
+        while let Some(x) = c {
+            if !seen.insert(Rc::as_ptr(x) as usize) {
+                return false;
+            }
+            let hit = match &x.val {
+                Bind::Val(v) => value(v, seen),
+                Bind::LetLazy { body, .. } => node(body, seen),
+                Bind::LetOp(d) => node(&d.body, seen),
+                Bind::LetInst(d) => def(d, seen),
+            };
+            if hit || context(&x.base, seen) {
+                return true;
+            }
+            c = x.next.as_ref();
+        }
+        false
+    }
+    let mut seen = HashSet::new();
+    node(n, &mut seen) || context(ctx, &mut seen)
+}
 fn impure_def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
     let d = d.over.get().unwrap_or(d);
     if !seen.insert(d as *const Def as usize) {

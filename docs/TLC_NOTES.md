@@ -951,3 +951,51 @@ SANY resolves these, so TLC never sees them.
   tuple of `f[a, b]`, the body of a recursive function definition, a label of an ASSUME/PROVE theorem (such a
   theorem is not a definition here), and an operand of a reference that is itself a
   selector without arguments.
+
+## 13. `TLCExt!Trace`, `CounterExample` and the postconditions
+
+Read from the code and then run (TLC of 6 November 2026); the `test/cli.test.ts` and `test/regress` cases of
+issue 60 hold TLC's output.
+
+- `Trace` (`tlc2/module/TLCExt.java:211-280`) evaluates in the state `s0` it is given, which under a prime is
+  the successor. A state with an unassigned variable is the error "In evaluating TLCExt!Trace, the state is not
+  completely specified yet (variables x, y undefined)." (names sorted as text): a postcondition, an assumption,
+  the initial predicate before its last assignment. An initial state gives that state alone. A state that the
+  search has stored (the state being expanded; a new state by the time its invariants are checked) gives the
+  stored path to it, `getTraceInfo`, and the state. A state not stored yet (in a constraint or an action
+  constraint, under a prime; a successor outside the model or seen before) gives the path to the worker's
+  current state, that state and `s0`.
+- That current state is a thread-local which `getTraceInfo` moves to an ancestor while it rebuilds a path, and the
+  branch for a stored state does not put it back. So after `Trace` on a state three or more deep, `Trace` on a
+  state that is not stored lacks states (seen: `Trace'` on a step to a known state in `[][A]_v`; `Trace` in a
+  CONSTRAINT next to an invariant that reads `Trace`; `Trace` and then `Trace'` in the next-state relation).
+  Rebuilding a path also takes the steps again, with the effects of the actions (a `Print` is printed again).
+- In an ALIAS `Trace` is bound to the behaviour that is printed, up to and including the state (`T/TLCTrace.java`
+  `printTrace`, `subList(0, j)` with `j = idx + 1`). For a lasso (`L/LiveWorker.java:877-881`) the states before
+  the one where the cycle starts get `subList(0, j)` with `j = i`, one state less. On a temporal counterexample
+  found during the search (`L/LiveCheck.java:795-860`) `Trace` is not bound and fails from the second state on
+  ("Index 32767 out of bounds for length 1"); `Trace'` in an ALIAS cannot be evaluated.
+- In simulation `Trace` is the behaviour simulated so far, each record with a field `_action`.
+- Postconditions (`TI/Tool.java:3667-3700`, `checkPostConditionWithContext`): in order, the first that is not
+  true is reported (2404 false, 2405 failed, 2780 a `_POSSIBLE` never witnessed) and ends the loop. After a run
+  without a violation the code is the exit status (`T/ModelChecker.java:293`). After a violation the callers drop
+  it: `T/Worker.java:612-676` (`doPostCondition`, after `doNextSetErr` has printed the trace: an invariant, an
+  action property, a deadlock), `T/ModelChecker.java:160-167` (a violation in an initial state),
+  `L/LiveWorker.java:1018` (a lasso, after "Back to state" or the stuttering line), `L/LiveCheck.java:857` (a
+  temporal counterexample during the search), `T/Simulator.java:344` (after the statistics). A deadlock in the
+  state that completes a temporal counterexample runs them twice. An evaluation that fails in the specification
+  (2111, an assertion, an error in Init, an assumption) runs none.
+- A postcondition whose definition is constant level was evaluated at startup and replaced by its value
+  (`TI/SpecProcessor.java:344-372`), so `Spec.getPostConditionSpecs` (`TI/Spec.java:308-333`) fails with "The
+  post condition Post cannot be a constant.": exit status 255 after a run without a violation; after a violation
+  the worker's handler swallows it and no postcondition is evaluated.
+- `CounterExample` (`V/CounterExample.java`): `[state |-> {<<i, state>>}, action |-> {<<<<i, s>>, action, <<j, t>>>>}]`,
+  `i` from 1. An action is `[name, location |-> [beginLine, beginColumn, endLine, endColumn, module]]`, with
+  `context` (a record of the parameters) and `parameters` (their names) when it has parameters
+  (`V/RecordValue.java:172-196`). A lasso has the step from the last state back, by the action printed as
+  "Back to state"; stuttering a step from the last state to itself by the action that led to that state, which for
+  an initial state is `[name |-> "UnnamedAction", location |-> [0, 0, 0, 0, "--TLA+ BUILTINS--"]]`. The states
+  are what the ALIAS makes of them in `Worker.doPostCondition`, `LiveCheck` and the simulator; plain in a lasso
+  and for an initial state. Where no violation is bound (anywhere but these calls) it is the empty graph.
+  The fields print in the order `state`, `action` because `_TLCTrace.tla`, which TLC always loads, names
+  `state` first (with `-tool` it is the other way round).

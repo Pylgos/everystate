@@ -69,4 +69,16 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   exit status 13 in both, at a different point, so the state counts and the counterexample differ (TLC's
   differ from run to run). With `-lncheck final` both check once, on the complete graph.
 - `RandomElement` and the `Randomization` module use a different generator.
+- `TLCExt!Trace` in a state other than the one being expanded (under a prime, in a constraint): TLC
+  builds it from a "current state" that an earlier evaluation of `Trace` can leave on an ancestor,
+  and the behaviour then lacks states. With `[][P(Trace, Trace')]_v`, for one, `Trace'` on a step to
+  a state seen before is two states long when the step before it led to a new state three or more
+  deep. everystate always gives the behaviour to the state being expanded followed by the other
+  state. In an ALIAS, TLC's `Trace'` cannot be evaluated, and on a temporal counterexample found
+  during the search its `Trace` fails from the second state on; everystate gives the behaviour up to
+  the state in both. In simulation `Trace` is an error (TLC: the behaviour simulated so far, each
+  state with an `_action` field).
+- A POSTCONDITION whose definition is a constant, such as `Post == FALSE`: TLC rejects it after a
+  run without a violation ("The post condition Post cannot be a constant.") and, after a violation,
+  silently evaluates no postcondition at all. everystate evaluates it like any other.
 - Reproductions of behaviours fixed during the port are in `test/regress/port/` and run as part of `npm test`.

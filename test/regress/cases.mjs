@@ -88,6 +88,25 @@ export const cases = [
   // issue 49: the k-subsets of a finite set are a finite set, also when there are too many to enumerate;
   // two SUBSETs are equal when their bases are
   { name: 'issue49-large-ksubset-is-finite', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, FiniteSets, FiniteSetsExt', "ASSUME IsFiniteSet(kSubset(10, 1..30)) /\\ Cardinality(kSubset(10, 1..30)) = 30045015\nASSUME SUBSET (1..30) = SUBSET (1..30) /\\ SUBSET (1..30) # SUBSET (1..31)\nVARIABLE x\nInit == x = 0\nNext == x' = x") },
+  // issue 60: Trace is the behaviour by which the search first reached the state: in an invariant and in an
+  // action that of the state, in a constraint and under a prime that of the state being expanded and then
+  // the successor. Each case holds, or stops where it does, only with those values.
+  ...Object.entries({
+    'in-an-invariant': ['INVARIANT Inv', "Inv == /\\ Trace[Len(Trace)] = [x |-> x, y |-> y] /\\ Trace[1].x \\in {0, 1} /\\ Trace[1].y = \"a\"\n       /\\ \\A i \\in 1..(Len(Trace) - 1) : Step(Trace[i], Trace[i + 1])\n       /\\ (x = 4 => Trace = <<[x |-> 0, y |-> \"a\"], [x |-> 2, y |-> \"b\"], [x |-> 4, y |-> \"b\"]>>)"],
+    'ends-the-search': ['INVARIANT Inv', 'Inv == Len(Trace) < 3'],
+    'in-a-constraint': ['CONSTRAINT Con\nINVARIANT Inv', "Con == Len(Trace) <= 2 /\\ Trace[Len(Trace)] = [x |-> x, y |-> y]\nInv == x <= 4"],
+    'in-an-action-constraint': ['ACTION_CONSTRAINT Con', "Con == Len(Trace) < 2 /\\ Trace' = Append(Trace, [x |-> x', y |-> y'])"],
+    'in-an-action-property': ['PROPERTY Prop', "Prop == [][Trace[Len(Trace)] = [x |-> x, y |-> y] /\\ (x = 2 /\\ y = \"a\" /\\ x' = 4 => Trace = <<[x |-> 1, y |-> \"a\"], [x |-> 2, y |-> \"a\"]>>)]_<<x, y>>"],
+    'with-a-view': ['VIEW View\nINVARIANT Inv', "View == x\nInv == Trace[Len(Trace)] = [x |-> x, y |-> y] /\\ (x = 4 => Len(Trace) = 3 /\\ Trace[2].x = 2)"],
+    'in-a-temporal-property': ['PROPERTY Live', 'Live == <>[](Len(Trace) < 3)'],
+  }).map(([n, [cfg, defs]]) => ({ name: 'issue60-trace-' + n, cfg: `${n === 'in-a-temporal-property' ? 'SPECIFICATION Spec' : 'INIT Init\nNEXT Next'}\n${cfg}\nCHECK_DEADLOCK FALSE\n`,
+    tla: m('T', 'Naturals, Sequences, TLCExt', `VARIABLES x, y\nInit == x \\in {0, 1} /\\ y = "a"\nNext == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y\n        \\/ x < 3 /\\ x' = x + 2 /\\ y' = "b"\nStep(s, t) == \\/ t.x = s.x + 1 /\\ t.y = s.y\n              \\/ t.x = s.x + 2 /\\ t.y = "b"\nSpec == Init /\\ [][Next]_<<x, y>>\n${defs}`) })),
+  { name: 'issue60-trace-in-an-action', cfg: 'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, Sequences, TLCExt', "VARIABLE x\nInit == x \\in {0, 5} /\\ Trace = <<[x |-> x]>>\nNext == Len(Trace) < 3 /\\ x' = x + 1 /\\ Trace' = Append(Trace, [x |-> x'])") },
+  // ... and over a thousand states: a state that carries its own history has one behaviour, which Trace must be
+  ...[['', 'INVARIANT Inv'], ['-in-a-constraint', 'CONSTRAINT Con'], ['-under-a-prime', 'ACTION_CONSTRAINT Step']].map(([n, cfg]) => ({ name: 'issue60-trace-is-the-history' + n, cfg: `INIT Init\nNEXT Next\n${cfg}\nCHECK_DEADLOCK FALSE\n`,
+    tla: m('T', 'Naturals, Sequences, TLCExt', `VARIABLES x, h\nXs(t) == [i \\in 1..Len(t) |-> t[i].x]\nInit == x \\in 0..2 /\\ h = <<x>>\nNext == Len(h) < 6 ${n ? '' : '/\\ Xs(Trace) = h '}/\\ \\E d \\in 1..3 : x' = (x * 3 + d) % 17 /\\ h' = Append(h, x')\nInv == Xs(Trace) = h /\\ Trace[Len(Trace)] = [x |-> x, h |-> h]\nCon == Xs(Trace) = h\nStep == Xs(Trace') = h'`) })),
+  // ... and CounterExample is the empty graph wherever it is not a postcondition after a violation
+  { name: 'issue60-counterexample-during-the-search', cfg: INV, tla: m('T', 'Naturals, TLCExt', "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == CounterExample = [state |-> {}, action |-> {}]") },
   // issue 60: after a run without a violation, CounterExample is the empty graph and its trace is empty
   { name: 'issue60-counterexample-of-a-clean-run', cfg: 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n', tla: m('T', 'Naturals, TLC, TLCExt', "VARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == CounterExample = [action |-> {}, state |-> {}] /\\ ToTrace(CounterExample) = <<>>") },
   // issue 43: an invariant found true is not evaluated again inside a later one that names it
