@@ -240,7 +240,17 @@ pub fn model_value(name: &str) -> StrId {
     if b.len() > 2 && b[1] == b'_' {
         ANY_TYPED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    let mut made = MODEL_VALUES.lock().unwrap();
+    if !made.contains(name) {
+        made.insert(name.to_string());
+    }
     str_id(name)
+}
+/// The names of the model values made so far, by the configuration or TLCModelValue.
+static MODEL_VALUES: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Is there a model value of this name? What reads values from outside (CBOR) must not make one.
+pub fn is_model_value(name: &str) -> bool {
+    MODEL_VALUES.lock().unwrap().contains(name)
 }
 pub fn model_type(id: StrId) -> Option<u8> {
     if !any_typed() || id.0 >= PROVISIONAL {

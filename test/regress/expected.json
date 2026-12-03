@@ -493,5 +493,45 @@
   "exit": 0,
   "generated": 3,
   "distinct": 3
+ },
+ "issue52-dot-digraph": {
+  "exit": 0,
+  "generated": 4,
+  "distinct": 4
+ },
+ "issue53-cbor": {
+  "exit": 0,
+  "generated": 23,
+  "distinct": 23
+ },
+ "issue53-cbor-truncated-input": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue53-cbor-unknown-model-value": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue53-cbor-duplicate-set-element": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue53-cbor-float": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue53-cbor-infinite-set": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
+ },
+ "issue53-cbor-missing-file": {
+  "exit": 10,
+  "generated": null,
+  "distinct": null
  }
 }

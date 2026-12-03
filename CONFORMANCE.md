@@ -97,4 +97,27 @@ from the Java implementation, and the community-module operators (21 of 21 runna
 - TLC's bound on a set it constructs (`-maxSetSize`, one million elements) is applied only to what a
   filter keeps of a set that cannot be built (`SUBSET S` with more than 26 elements in S, a large
   `kSubset`); other sets may be larger than TLC allows.
+- Community modules. Every operator that TLC computes with a Java override is computed natively, except
+  `SVG!NodesOfDirectedMultiGraph`, which is an error: TLC lays the graph out with a library.
+  - `GraphViz!DotDiGraph` names a node by TLC's fingerprint of its value, which depends on a polynomial
+    that TLC draws at random for every run unless `-fp N` names one. everystate uses the one of `-fp N`,
+    and polynomial 0 without the option; the strings are then TLC's. A node that is or contains a model
+    value is an error: its fingerprint is the number TLC's JVM gave the name.
+  - `CBOR`: bytes, values and error messages are TLC's. Two things differ because of the values
+    themselves: a set of values that cannot be compared (`{1, "a"}`) is an error when it is built, where
+    TLC can still encode it, and a string is a sequence of Unicode characters, so `SubSeq` cannot cut a
+    character above U+FFFF in two as TLC's UTF-16 strings allow (TLC then refuses to encode the half).
+    `FromCBOR` knows a model value of `TLCExt!TLCModelValue` once that expression has been evaluated. TLC
+    evaluates every constant definition before anything else, so `M == TLCModelValue("m")` is enough
+    for it; here `M` must have been used before the bytes are decoded, or the model value is an error.
+    Errors of the file system, and of a set that is not a constant like `Nat` and cannot be enumerated,
+    have other words than TLC's.
+  - `Json!ToJsonObject` and `ToJsonArray` depend, in TLC, on how a value was made and not only on what
+    it is: `ToJsonObject(<<4, 5>>)` is `{"0":4,"1":5}` and `ToJsonObject([i \in 1..2 |-> i + 3])` is
+    `[4,5]`, and `ToJsonArray([a |-> 1])` is an error where `ToJsonArray("a" :> 1)` is `{"a":1}`.
+    everystate has one form for equal values and gives the second answer of each pair, and `{}` for the
+    empty sequence.
+  - An operator argument whose body is a number or a string (`FoldSet(LAMBDA x, y : 7, 0, S)`) makes TLC's
+    overrides fail ("Cannot cast tlc2.value.impl.IntValue to tlc2.value.impl.OpValue"); here it is an
+    operator like any other.
 - Reproductions of behaviours fixed during the port are in `test/regress/port/` and run as part of `npm test`.

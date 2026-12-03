@@ -712,3 +712,70 @@ test('compiled code walks a quantifier with several bounds over a set of subsets
   }
   fs.rmSync(dir, { recursive: true });
 });
+
+// Issues 52 and 53: operators of the bundled community modules that TLC computes in Java. An ASSUME runs one
+// expression in a module that extends `ext`; the result is the exit status and what was printed.
+const assume = async (ext: string, expr: string, ...args: string[]) => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-community-'));
+  fs.writeFileSync(path.join(dir, 'T.tla'), `---- MODULE T ----\nEXTENDS Naturals, TLC, ${ext}\nASSUME PrintT(${expr})\n====\n`);
+  fs.writeFileSync(path.join(dir, 'T.cfg'), '');
+  const r = spawnSync(bin, [...args, 'T.tla'], { cwd: dir, encoding: 'utf8' });
+  fs.rmSync(dir, { recursive: true });
+  return r;
+};
+
+// GraphViz!DotDiGraph names a node by TLC's fingerprint of its value, so the string depends on the polynomial:
+// TLC draws one at random unless -fp gives its index. These are the strings of TLC with -fp 0 and -fp 77.
+test('DotDiGraph gives the string of TLC for the polynomial of -fp', async () => {
+  const graph = String.raw`DotDiGraph([node |-> 0..2, edge |-> {<<i, (i + 1) % 3>> : i \in 0..2}], LAMBDA v : <<"n", v>>, LAMBDA e : e[2] - e[1])`;
+  const dot = (a: string, b: string, c: string) => String.raw`"digraph MyGraph {${a}[label=<<\"n\", 0>>];${b}[label=<<\"n\", 1>>];${c}[label=<<\"n\", 2>>];${a}->${b}[label=1];${b}->${c}[label=1];${c}->${a}[label=-2];}"`;
+  for (const [args, ids] of [[[], ['-3406341414084290173', '-686636423115914061', '-7115858903467826205']], [['-fp', '0'], ['-3406341414084290173', '-686636423115914061', '-7115858903467826205']],
+    [['-fp', '77'], ['-7027248595005161698', '-5857400974037413987', '-8164605589332456']]] as [string[], [string, string, string]][]) {
+    const r = await assume('GraphViz', graph, ...args);
+    assert.equal(r.status, 0, r.stdout);
+    assert.ok(r.stdout.includes(dot(...ids) + '\n'), args.join(' ') + '\n' + r.stdout);
+    assert.match(r.stdout, new RegExp(`Model-Checking with fp ${args[1] ?? 0} and seed`));
+  }
+  // the fingerprint of a model value is the number TLC gave its name: not something to guess
+  const r = await assume('GraphViz, TLCExt', 'DotDiGraph([node |-> {TLCModelValue("m")}, edge |-> {}], LAMBDA v : v, LAMBDA e : e)');
+  assert.equal(r.status, 10);
+  assert.match(r.stdout, /DotDiGraph cannot compute TLC's fingerprint of the model value m/);
+});
+
+// TLC computes the positions with a graph layout library. The TLA+ definition (a CHOOSE over all functions
+// to [x: Int, y: Int]) used to be evaluated, and failed on the set Int without naming the operator.
+test('NodesOfDirectedMultiGraph is an error that names the operator', async () => {
+  const r = await assume('SVG', 'NodesOfDirectedMultiGraph({"v1", "v2"}, {<<"v1", "v2">>}, [algo |-> "Sugiyama", view_width |-> 100, view_height |-> 100, layering |-> "LONGEST_PATH", node_width |-> 5, node_height |-> 5])');
+  assert.equal(r.status, 10);
+  assert.match(r.stdout, /\nSVG!NodesOfDirectedMultiGraph is not supported: /);
+});
+
+// The messages of TLC's CBOR override, each with the offset of the item it is about.
+test('CBOR refuses what TLC refuses, in its words', async () => {
+  for (const [expr, message] of [
+    ['FromCBOR(<<130, 130, 1>>)', 'FromCBOR: the input ends inside a CBOR data item at byte 1.'],
+    // an empty map needs no byte: the one that is missing is that of the array's third element
+    ['FromCBOR(<<131, 24, 1, 160>>)', 'FromCBOR: the input ends inside a CBOR data item at byte 4.'],
+    ['FromCBOR(<<1, 2>>)', 'FromCBOR: there are bytes after the first CBOR data item at byte 1.'],
+    ['FromCBOR(<<130, 1, 64>>)', 'FromCBOR: a byte string has no TLA+ counterpart at byte 2.'],
+    ['FromCBOR(<<159, 1, 255>>)', 'FromCBOR: indefinite-length items are not supported at byte 0.'],
+    ['FromCBOR(<<252>>)', 'FromCBOR: the initial byte 0xfc is not well-formed at byte 0.'],
+    ['FromCBOR(<<59, 255, 255, 255, 255, 255, 255, 255, 255>>)', "FromCBOR: the integer -18446744073709551616 is outside TLC's range -2147483648..2147483647 at byte 0."],
+    ['FromCBOR(<<98, 195, 40>>)', 'FromCBOR: a text string is not valid UTF-8 at byte 0.'],
+    ['FromCBOR(<<193, 1>>)', 'FromCBOR: tag 1 has no TLA+ counterpart at byte 0.'],
+    ['FromCBOR(<<217, 128, 232, 129, 131, 1, 2, 3>>)', 'FromCBOR: tag 33000 must enclose an array of [key, value] arrays at byte 0.'],
+    ['FromCBOR(<<162, 97, 97, 1, 97, 97, 2>>)', 'FromCBOR: the key "a" occurs twice at byte 0.'],
+    ['FromCBOR(<<217, 1, 2, 132, 3, 245, 2, 97, 97>>)', 'FromCBOR: TLC cannot compare the elements 3 and TRUE at byte 0.'],
+    ['FromCBOR(<<216, 39, 97, 113>>)', 'FromCBOR: the model value q is not defined in the model at byte 0. Declare it in the .cfg or create it with TLCExt!TLCModelValue("q").'],
+    ['FromCBOR(<<1, 256>>)', 'The argument of FromCBOR should be a sequence of integers in 0..255, but instead it is:\n<<1, 256>>'],
+    ['ToCBOR(<<1, {Nat}>>)', 'ToCBOR cannot encode a special set constant:\nNat'],
+    ['ToCBOR([x \\in Nat |-> x])', 'ToCBOR cannot encode a function with the infinite domain:\nNat'],
+    ['CBORSerialize(1, 2)', 'The first argument of CBORSerialize should be a string, but instead it is:\n1'],
+    ['CBORDeserialize("nope.cbor")', 'CBORDeserialize could not read nope.cbor: the file does not exist.'],
+  ] as [string, string][]) {
+    const r = await assume('CBOR', expr);
+    assert.equal(r.status, 10, expr);
+    assert.ok(r.stdout.includes(`of module T failed.\n${message}\n`), expr + '\n' + r.stdout);
+  }
+});

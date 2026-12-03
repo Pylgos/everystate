@@ -1075,6 +1075,485 @@ fn svg_elem(ev: &Evaluator, elem: &Value) -> R<Value> {
     Ok(mk_str(&o))
 }
 
+// ---- GraphViz (GraphViz.java): the id of a node is TLC's fingerprint of its value (tlc2.util.FP64) ----
+/// The irreducible polynomials of TLC's FP64, by the index of `-fp`.
+const FP_POLYS: [u64; 131] = [
+    0x911498ae0e66bad6, 0xda8a0ba66dae0181, 0xc02f176b8f268d9f, 0xd617bb1220fc7812, 0xc6fd951ad34f9f74, 0xdd1897bd991704d4,
+    0xf5394c541cbfd343, 0xb1dded37b5c7b8f7, 0xb713ff61039dc632, 0xdfb340cb2fb03d43, 0xbc3e7e4c5ecb76a3, 0xdbb4b1349cd7058a,
+    0xf53e9dcb9e915cdf, 0xca5f58e90dd01848, 0x80e7ff4406891aa1, 0xab541bf881fa8571, 0xbf274e07ac5499d5, 0x939b1ea933040a4e,
+    0xb791a595448d75b1, 0x8bf88d6ef85563a2, 0xecb33ec339513a53, 0xfa2d3e722db5208a, 0xb4e2058aac479d24, 0xafbd6474e7213b82,
+    0x98c1694d14ffaeef, 0xe188fb5c0a125e24, 0xfa71cc3865487d80, 0x891135f7c1c94569, 0xcf77cdd16d22e3e6, 0xeb5e3a1d2e2bb4b5,
+    0x92f7f5b69cd00c55, 0xa9fbbe40ca3b9ae9, 0x84a7b33d85295bde, 0xebd4680dbb6fdee2, 0xa31fc46a0583b4d0, 0xa792c94f15de3e49,
+    0xd9d60a9feff4521a, 0x9227ba31dfdda04b, 0xfb4c89c607ce162d, 0xa89b3b2e01479cc0, 0xb35a0c2a28b89f7d, 0x91d0b700b99d9ec2,
+    0xf0646bbda05020b0, 0xcb5d5f63ce043056, 0xd276b6a04f42a1b8, 0xbc1a7a7dbfeb47a3, 0xe138acff7a963036, 0xed860223c1557ee7,
+    0x9b2491e980150ab6, 0xe7e03dd8a5b4e59e, 0xaaa3f5eac516783c, 0xfe78cc267a724180, 0xc22519a21edfac64, 0xcdb2941933fec60f,
+    0xc5f485551ef38aa1, 0xa19293d250bd3335, 0xa4d4c215a50b7afe, 0xc1155176406a5070, 0xecadaa8200e123ec, 0xbacfe629d58b2f08,
+    0xded991082148cb42, 0x9a0ccbe5deaa88db, 0x9a83246f342061bb, 0xb71482842297ab05, 0xf2407eeb997592bd, 0xb7b43d4b5c4c4bcc,
+    0xb339a2568221ffe7, 0xdb4b6b379446ef9e, 0xe43c205bb5c0b2b6, 0xe8e1d141f19d6db0, 0xd19e8710a4ea1c86, 0x9704cecfa8d6d07b,
+    0xb0a35716162c3f26, 0xa2a68c0cf56390ac, 0xe4a74bc601c95b46, 0xe668fff675595e56, 0xe0ea77ebe06fabbb, 0xa8bb94f585279523,
+    0xbeb667b42b684f21, 0xd7b65410189e28af, 0x85722037beffc5b9, 0xe7e7c5f773426204, 0xa5fd0cc8e060c6f4, 0xb8f91ee9065dcf95,
+    0xb4047008040f8b50, 0xecb9ab6291c8cfcc, 0xe08bb9b70caad6df, 0xd6e086a301d95d56, 0xf6a808f5f3fb9da3, 0xfa74b8a8ef86fbc5,
+    0xa0b6b33ba9e6381c, 0x8c78703427873dbb, 0xc5516ea423011021, 0xb075cce8528ae7e2, 0x92e4a37979e2b13b, 0xafc9ab000ed81026,
+    0xf1873f2a861a518a, 0xf885d6b35770192c, 0xd2a82f27f71f5f7e, 0xd5e7a4dd8beb2d9f, 0xbab9e7e65dc23e0f, 0xd5fc877c0bdf5b85,
+    0xab428169b9f31c02, 0xb7b1351f9266d3ea, 0xfad564914328f635, 0x9623ecb1000db9bd, 0x88d371ec6644c892, 0xd0a71270573e271c,
+    0xbd200d763f9d81b4, 0x8484fd96374bf2ea, 0xe0d0810749432294, 0x8ebe9dadc88658ba, 0xf6268c58993ae542, 0xd6cc88fed0d359c9,
+    0xbcaddb8d40a16690, 0x92817c6db421cbf6, 0xac63721120a371b5, 0xd6cc137fdced0820, 0xf1c5fbaebb617bd7, 0xac35d78c765237a5,
+    0xbd0a471fa9a23116, 0x943a7031b946a5ae, 0xe4e83520cb1aaebb, 0xe92a4b73246dd124, 0xafc1e070787c4c86, 0xdfe84d42cf06286b,
+    0x8b29ec962e4b964b, 0x807eb5de812ede0f, 0xa3cd71299c8b3bfd, 0x845b8031ef886f35, 0x91f5a5fa9c5515a5,
+];
+/// The index given with `-fp`. TLC draws one at random when there is none; index 0 is what we use.
+pub static FP_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// FP64 of one polynomial: the fingerprint of a string of bytes, extended a byte at a time.
+struct Fp64 {
+    poly: u64,
+    table: [u64; 256],
+}
+impl Fp64 {
+    fn new(poly: u64) -> Fp64 {
+        // powers of x modulo the polynomial (bit 63 is x^0), then the reduction of each top byte
+        let mut power = [0u64; 72];
+        let mut t = 1u64 << 63;
+        for p in power.iter_mut() {
+            *p = t;
+            t = (t >> 1) ^ if t & 1 != 0 { poly } else { 0 };
+        }
+        let mut table = [0u64; 256];
+        for (j, e) in table.iter_mut().enumerate() {
+            for k in 0..8 {
+                if j & (1 << k) != 0 {
+                    *e ^= power[71 - k];
+                }
+            }
+        }
+        Fp64 { poly, table }
+    }
+    fn byte(&self, fp: u64, b: u8) -> u64 {
+        (fp >> 8) ^ self.table[((b as u64 ^ fp) & 0xff) as usize]
+    }
+    fn int(&self, mut fp: u64, x: i32) -> u64 {
+        for b in x.to_le_bytes() {
+            fp = self.byte(fp, b);
+        }
+        fp
+    }
+    // a Java string: its length in UTF-16 units, then the low byte of each unit
+    fn string(&self, mut fp: u64, s: &str) -> u64 {
+        fp = self.byte(fp, 3);
+        fp = self.int(fp, s.encode_utf16().count() as i32);
+        for c in s.encode_utf16() {
+            fp = self.byte(fp, c as u8);
+        }
+        fp
+    }
+    /// Value.fingerPrint of TLC: a function by its domain (a sequence is a function on 1..n), a set by
+    /// its elements in normalized order. The numbers are the kinds of tlc2.value.ValueConstants.
+    fn value(&self, ev: &Evaluator, mut fp: u64, v: &Value) -> R<u64> {
+        match v {
+            Value::Bool(b) => Ok(self.byte(self.byte(fp, 0), if *b { b't' } else { b'f' })),
+            Value::Int(i) => Ok(self.int(self.byte(fp, 1), *i as i32)),
+            Value::Str(s) => Ok(self.string(fp, &str_of(*s))),
+            Value::Tuple(_) | Value::Record(_) | Value::Fcn(_) => {
+                let (dom, vals) = (domain_elems(v)?, fcn_values(v)?);
+                fp = self.int(self.byte(fp, 9), vals.len() as i32);
+                for (d, x) in dom.iter().zip(vals) {
+                    fp = self.value(ev, self.value(ev, fp, d)?, x)?;
+                }
+                Ok(fp)
+            }
+            Value::Set(s) if s.enumerable() => {
+                let e = s.elems()?;
+                fp = self.int(self.byte(fp, 5), e.len() as i32);
+                for x in e {
+                    fp = self.value(ev, fp, x)?;
+                }
+                Ok(fp)
+            }
+            Value::LazyFcn(lf) => match lf.force(ev)? {
+                Value::LazyFcn(_) => fail(format!("DotDiGraph cannot compute TLC's fingerprint of the value:\n{}", fmt(v))),
+                f => self.value(ev, fp, &f),
+            },
+            // TLC's fingerprint of a model value is the number its name has in the JVM's table of strings
+            Value::Model(_) => fail(format!("DotDiGraph cannot compute TLC's fingerprint of the model value {}: it depends on TLC's internal numbering of names.", fmt(v))),
+            _ => fail(format!("DotDiGraph cannot compute TLC's fingerprint of the value:\n{}", fmt(v))),
+        }
+    }
+}
+/// GraphViz!DotDiGraph(G, VL, EL): the graph in DOT, nodes and edges in normalized order, each node
+/// named by its fingerprint and labelled with what VL and EL give, printed as TLC prints a value.
+fn dot_digraph(ev: &Evaluator, a: &[Value]) -> R<Value> {
+    let g = unlazy(ev, &a[0])?;
+    let field = |f: &str| match &g {
+        Value::Record(r) => match r.get(str_id(f)) {
+            Some(Value::Set(s)) if s.enumerable() => Ok(s.clone()),
+            Some(v) => fail(format!("The field {} of the graph given to DotDiGraph must be a finite set, but it is:\n{}", f, fmt(v))),
+            None => fail(format!("The graph given to DotDiGraph must have the field {}:\n{}", f, fmt(&g))),
+        },
+        _ => fail(format!("An DiGraph must be a record. Value given is:\n{}", fmt(&g))),
+    };
+    let (nodes, edges) = (field("node")?, field("edge")?);
+    let poly = FP_POLYS[FP_INDEX.load(std::sync::atomic::Ordering::Relaxed)];
+    let fp = Fp64::new(poly);
+    let id = |v: &Value| fp.value(ev, fp.poly, v).map(|x| x as i64);
+    let mut o = String::from("digraph MyGraph {");
+    for n in nodes.elems()? {
+        o += &format!("{}[label={}];", id(n)?, fmt(&ev.apply_op(&a[1], &[n.clone()])?));
+    }
+    for e in edges.elems()? {
+        match e {
+            Value::Tuple(t) if t.len() >= 2 => o += &format!("{}->{}[label={}];", id(&t[0])?, id(&t[1])?, fmt(&ev.apply_op(&a[2], &[e.clone()])?)),
+            _ => return fail(format!("An edge of the graph given to DotDiGraph must be a tuple of at least two elements, but it is:\n{}", fmt(e))),
+        }
+    }
+    o.push('}');
+    Ok(mk_str(&o))
+}
+
+// ---- CBOR (CBOR.java): RFC 8949, with tags 39 (model value), 258 (set) and 33000 (function) ----
+const CBOR_MODEL: u64 = 39;
+const CBOR_SET: u64 = 258;
+const CBOR_FCN: u64 = 33000;
+// the initial byte of a major type and the shortest form of its argument
+fn cbor_head(o: &mut Vec<u8>, major: u8, n: u64) {
+    let ib = major << 5;
+    if n < 24 {
+        o.push(ib | n as u8);
+    } else if n <= 0xff {
+        o.push(ib | 24);
+        o.push(n as u8);
+    } else if n <= 0xffff {
+        o.push(ib | 25);
+        o.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= 0xffff_ffff {
+        o.push(ib | 26);
+        o.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        o.push(ib | 27);
+        o.extend_from_slice(&n.to_be_bytes());
+    }
+}
+fn cbor_text(o: &mut Vec<u8>, s: &str) {
+    cbor_head(o, 3, s.len() as u64);
+    o.extend_from_slice(s.as_bytes());
+}
+fn cbor_cannot<T>(op: &str, kind: &str, v: &Value) -> R<T> {
+    fail(format!("{} cannot encode {}:\n{}", op, kind, crate::pprint::ppr(&fmt(v))))
+}
+/// The one encoding of a value. Set elements, record fields and function arguments are in the order of
+/// their encoded bytes, so the bytes do not depend on the order of strings.
+fn cbor_encode(ev: &Evaluator, op: &str, v: &Value, o: &mut Vec<u8>) -> R<()> {
+    let each = |xs: &[Value]| -> R<Vec<Vec<u8>>> {
+        xs.iter()
+            .map(|x| {
+                let mut b = vec![];
+                cbor_encode(ev, op, x, &mut b)?;
+                Ok(b)
+            })
+            .collect()
+    };
+    match v {
+        Value::Int(n) if *n >= 0 => cbor_head(o, 0, *n as u64),
+        Value::Int(n) => cbor_head(o, 1, (-1 - *n) as u64),
+        Value::Bool(b) => o.push(if *b { 0xf5 } else { 0xf4 }),
+        Value::Str(s) => cbor_text(o, &str_of(*s)),
+        Value::Model(m) => {
+            cbor_head(o, 6, CBOR_MODEL);
+            cbor_text(o, &str_of(*m));
+        }
+        Value::Tuple(t) => {
+            cbor_head(o, 4, t.len() as u64);
+            for x in t.iter() {
+                cbor_encode(ev, op, x, o)?;
+            }
+        }
+        Value::Record(_) | Value::Fcn(_) => {
+            let record = matches!(v, Value::Record(_));
+            let (keys, vals) = (each(&domain_elems(v)?)?, fcn_values(v)?);
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            order.sort_by(|i, j| keys[*i].cmp(&keys[*j]));
+            if record {
+                cbor_head(o, 5, keys.len() as u64);
+            } else {
+                cbor_head(o, 6, CBOR_FCN);
+                cbor_head(o, 4, keys.len() as u64);
+            }
+            for i in order {
+                if !record {
+                    cbor_head(o, 4, 2);
+                }
+                o.extend_from_slice(&keys[i]);
+                cbor_encode(ev, op, &vals[i], o)?;
+            }
+        }
+        Value::LazyFcn(lf) => match lf.force(ev)? {
+            Value::LazyFcn(_) => return cbor_cannot(op, "a function with the infinite domain", &Value::Set(lf.domain(ev)?)),
+            f => cbor_encode(ev, op, &f, o)?,
+        },
+        Value::Set(s) if s.enumerable() => {
+            let mut items = each(s.elems()?)?;
+            items.sort();
+            cbor_head(o, 6, CBOR_SET);
+            cbor_head(o, 4, items.len() as u64);
+            for b in items {
+                o.extend_from_slice(&b);
+            }
+        }
+        // Nat, Int, STRING and Seq(S) are not sets to TLC's override, which names their kind
+        Value::Set(s) if matches!(s.k, SetK::Inf(_) | SetK::Seq(_)) => return cbor_cannot(op, "a special set constant", v),
+        Value::Set(_) => return cbor_cannot(op, "an infinite set", v),
+        _ => return cbor_cannot(op, "the value", v),
+    }
+    Ok(())
+}
+/// Reads one data item. It accepts what `cbor_encode` writes, and also arguments wider than necessary,
+/// elements and keys in any order and keys that are not strings; everything else is an error that
+/// names the offset of the item, in TLC's words.
+struct Cbor<'a> {
+    b: &'a [u8],
+    prefix: &'a str,
+    pos: usize,
+    /// the bytes that the unread items of the enclosing arrays and maps need, at one byte an item
+    owed: usize,
+}
+impl Cbor<'_> {
+    fn err<T>(&self, at: usize, problem: &str) -> R<T> {
+        fail(format!("{}: {} at byte {}.", self.prefix, problem, at))
+    }
+    fn truncated<T>(&self, at: usize) -> R<T> {
+        self.err(at, "the input ends inside a CBOR data item")
+    }
+    fn not_well_formed<T>(&self, at: usize) -> R<T> {
+        self.err(at, &format!("the initial byte 0x{:02x} is not well-formed", self.b[at]))
+    }
+    fn document(&mut self) -> R<Value> {
+        let v = self.item()?;
+        if self.pos != self.b.len() {
+            return self.err(self.pos, "there are bytes after the first CBOR data item");
+        }
+        Ok(v)
+    }
+    fn initial(&mut self) -> R<u8> {
+        if self.pos == self.b.len() {
+            return self.truncated(self.pos);
+        }
+        self.pos += 1;
+        Ok(self.b[self.pos - 1])
+    }
+    fn argument(&mut self, start: usize, major: u8, ai: u8) -> R<u64> {
+        if ai < 24 {
+            return Ok(ai as u64);
+        }
+        if ai == 31 && (2..=5).contains(&major) {
+            return self.err(start, "indefinite-length items are not supported");
+        }
+        if ai > 27 {
+            return self.not_well_formed(start);
+        }
+        let size = 1usize << (ai - 24);
+        if self.b.len() - self.pos < size {
+            return self.truncated(start);
+        }
+        let mut arg = 0u64;
+        for _ in 0..size {
+            arg = arg << 8 | self.b[self.pos] as u64;
+            self.pos += 1;
+        }
+        Ok(arg)
+    }
+    // checked before anything is allocated: the items cannot outnumber the bytes that are left for them
+    fn count(&self, start: usize, n: u64, min_bytes: usize) -> R<usize> {
+        // (Java's division: an empty map still fits where the bytes owed are one more than those left)
+        let left = (self.b.len() - self.pos) as i64 - self.owed as i64;
+        if n > i64::MAX as u64 || n as i64 > left / min_bytes as i64 {
+            return self.truncated(start);
+        }
+        Ok(n as usize)
+    }
+    fn member(&mut self) -> R<Value> {
+        self.owed -= 1;
+        self.item()
+    }
+    fn items(&mut self, n: usize) -> R<Vec<Value>> {
+        self.owed += n;
+        (0..n).map(|_| self.member()).collect()
+    }
+    fn text(&mut self, start: usize, len: u64) -> R<String> {
+        let n = self.count(start, len, 1)?;
+        match std::str::from_utf8(&self.b[self.pos..self.pos + n]) {
+            Ok(s) => {
+                self.pos += n;
+                Ok(s.to_string())
+            }
+            Err(_) => self.err(start, "a text string is not valid UTF-8"),
+        }
+    }
+    // the length of the array that must follow the tag at start
+    fn array_head(&mut self, start: usize, complaint: &str) -> R<usize> {
+        let at = self.pos;
+        let ib = self.initial()?;
+        if ib >> 5 != 4 {
+            return self.err(start, complaint);
+        }
+        let arg = self.argument(at, 4, ib & 0x1f)?;
+        self.count(at, arg, 1)
+    }
+    fn item(&mut self) -> R<Value> {
+        crate::eval::check_stack()?;
+        let start = self.pos;
+        let ib = self.initial()?;
+        let (major, ai) = (ib >> 5, ib & 0x1f);
+        if major == 7 {
+            return match ai {
+                20 => Ok(Value::Bool(false)),
+                21 => Ok(Value::Bool(true)),
+                22 => self.err(start, "null has no TLA+ counterpart"),
+                23 => self.err(start, "undefined has no TLA+ counterpart"),
+                25..=27 => self.err(start, "TLC cannot represent a floating-point number"),
+                28..=31 => self.not_well_formed(start),
+                _ => self.err(start, "a CBOR simple value has no TLA+ counterpart"),
+            };
+        }
+        let arg = self.argument(start, major, ai)?;
+        match major {
+            0 | 1 => {
+                if arg > i32::MAX as u64 {
+                    let n = if major == 1 { -1 - arg as i128 } else { arg as i128 };
+                    return self.err(start, &format!("the integer {} is outside TLC's range -2147483648..2147483647", n));
+                }
+                Ok(Value::Int(if major == 1 { -1 - arg as i64 } else { arg as i64 }))
+            }
+            2 => self.err(start, "a byte string has no TLA+ counterpart"),
+            3 => Ok(mk_str(&self.text(start, arg)?)),
+            4 => {
+                let n = self.count(start, arg, 1)?;
+                Ok(tuple_of(self.items(n)?))
+            }
+            5 => {
+                let n = self.count(start, arg, 2)?;
+                let (mut keys, mut vals) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                self.owed += 2 * n;
+                for _ in 0..n {
+                    keys.push(self.member()?);
+                    vals.push(self.member()?);
+                }
+                self.function(start, keys, vals)
+            }
+            _ => self.tagged(start, arg),
+        }
+    }
+    fn tagged(&mut self, start: usize, tag: u64) -> R<Value> {
+        match tag {
+            CBOR_MODEL => {
+                let at = self.pos;
+                let ib = self.initial()?;
+                if ib >> 5 != 3 {
+                    return self.err(start, "tag 39 must enclose a text string");
+                }
+                let len = self.argument(at, 3, ib & 0x1f)?;
+                let name = self.text(at, len)?;
+                // a model value is never made here: it must be one of the model's
+                if !is_model_value(&name) {
+                    return fail(format!(
+                        "{}: the model value {} is not defined in the model at byte {}. Declare it in the .cfg or create it with TLCExt!TLCModelValue(\"{}\").",
+                        self.prefix, name, start, name
+                    ));
+                }
+                Ok(Value::Model(str_id(&name)))
+            }
+            CBOR_SET => {
+                let n = self.array_head(start, "tag 258 must enclose an array")?;
+                let elems = self.items(n)?;
+                let order = self.distinct(start, &elems, "element")?;
+                Ok(SetV::of(order.into_iter().map(|i| elems[i].clone()).collect()))
+            }
+            CBOR_FCN => {
+                let complaint = "tag 33000 must enclose an array of [key, value] arrays";
+                let n = self.array_head(start, complaint)?;
+                let (mut keys, mut vals) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                self.owed += n;
+                for _ in 0..n {
+                    self.owed -= 1;
+                    if self.array_head(start, complaint)? != 2 {
+                        return self.err(start, complaint);
+                    }
+                    self.owed += 2;
+                    keys.push(self.member()?);
+                    vals.push(self.member()?);
+                }
+                self.function(start, keys, vals)
+            }
+            _ => self.err(start, &format!("tag {} has no TLA+ counterpart", tag)),
+        }
+    }
+    // a sequence, a record or a function, by the domain
+    fn function(&self, start: usize, keys: Vec<Value>, vals: Vec<Value>) -> R<Value> {
+        let order = self.distinct(start, &keys, "key")?;
+        let dom: Vec<Value> = order.iter().map(|i| keys[*i].clone()).collect();
+        Ok(make_fcn_owned(dom, order.iter().map(|i| vals[*i].clone()).collect()))
+    }
+    /// The indices of the items in TLC's order. Two items that are equal as values (01 and 18 01), or
+    /// that TLC cannot compare (1 and "a"), are an error. Up to 31 items the comparisons are those of
+    /// Java's sort, so that the error names the pair TLC names.
+    fn distinct(&self, start: usize, items: &[Value], what: &str) -> R<Vec<usize>> {
+        let cmp = |i: &usize, j: &usize| match compare(&items[*i], &items[*j]) {
+            Ok(c) => Ok(c),
+            Err(_) => {
+                let (x, y) = (&items[*i.min(j)], &items[*i.max(j)]);
+                self.err(start, &format!("TLC cannot compare the {}s {} and {}", what, crate::pprint::ppr(&fmt(x)), crate::pprint::ppr(&fmt(y))))
+            }
+        };
+        let n = items.len();
+        let mut a: Vec<usize> = (0..n).collect();
+        if (2..32).contains(&n) {
+            // the first run, reversed if it descends, then binary insertion of the rest
+            let mut run = 2;
+            if cmp(&a[1], &a[0])? == Ordering::Less {
+                while run < n && cmp(&a[run], &a[run - 1])? == Ordering::Less {
+                    run += 1;
+                }
+                a[..run].reverse();
+            } else {
+                while run < n && cmp(&a[run], &a[run - 1])? != Ordering::Less {
+                    run += 1;
+                }
+            }
+            for at in run..n {
+                let pivot = a[at];
+                let (mut left, mut right) = (0, at);
+                while left < right {
+                    let mid = (left + right) / 2;
+                    if cmp(&pivot, &a[mid])? == Ordering::Less {
+                        right = mid;
+                    } else {
+                        left = mid + 1;
+                    }
+                }
+                a.copy_within(left..at, left + 1);
+                a[left] = pivot;
+            }
+        } else {
+            try_sort_by(&mut a, cmp)?;
+        }
+        for k in 1..n {
+            if cmp(&a[k - 1], &a[k])? == Ordering::Equal {
+                return self.err(start, &format!("the {} {} occurs twice", what, crate::pprint::ppr(&fmt(&items[a[k]]))));
+            }
+        }
+        Ok(a)
+    }
+}
+// FromCBOR's argument: a sequence of integers in 0..255
+fn cbor_bytes(ev: &Evaluator, v: &Value) -> R<Vec<u8>> {
+    let v = unlazy(ev, v)?;
+    let bytes: Option<Vec<u8>> = match &v {
+        Value::Tuple(t) => t.iter().map(|x| if let Value::Int(b @ 0..=255) = x { Some(*b as u8) } else { None }).collect(),
+        _ => None,
+    };
+    match bytes {
+        Some(b) => Ok(b),
+        None => one_arg_err("FromCBOR", "sequence of integers in 0..255", &v),
+    }
+}
+
 pub fn overrides() -> Vec<Ov> {
     let mut v: Vec<Ov> = vec![];
     // FoldBag(op, base, bag): op(accumulator, element), once per copy, elements in normalized domain order.
@@ -1532,6 +2011,51 @@ pub fn overrides() -> Vec<Ov> {
             rows.push(make_fcn_from_pairs(pairs)?);
         }
         Ok(tuple_of(rows))
+    }));
+    v.push(("GraphViz", "DotDiGraph", 0b110, false, |ev, a| dot_digraph(ev, a)));
+    // CBOR: ToCBOR and FromCBOR in memory, CBORSerialize and CBORDeserialize through a file.
+    v.push(("CBOR", "ToCBOR", 0, false, |ev, a| {
+        let mut o = vec![];
+        cbor_encode(ev, "ToCBOR", &a[0], &mut o)?;
+        Ok(tuple_of(o.into_iter().map(|b| Value::Int(b as i64)).collect()))
+    }));
+    v.push(("CBOR", "FromCBOR", 0, false, |ev, a| {
+        let b = cbor_bytes(ev, &a[0])?;
+        Cbor { b: &b, prefix: "FromCBOR", pos: 0, owed: 0 }.document()
+    }));
+    v.push(("CBOR", "CBORSerialize", 0, false, |ev, a| {
+        if worker_impure("CBORSerialize") {
+            return impure_err();
+        }
+        let path = string(&a[0], "CBORSerialize", 0)?;
+        // the whole value is encoded first: one that cannot be leaves the file as it was
+        let mut o = vec![];
+        cbor_encode(ev, "CBORSerialize", &a[1], &mut o)?;
+        match ev.host.borrow().write_file(&path, &o) {
+            Ok(()) => Ok(Value::Bool(true)),
+            Err(e) => fail(format!("CBORSerialize could not write {}: {}.", path, e)),
+        }
+    }));
+    v.push(("CBOR", "CBORDeserialize", 0, false, |ev, a| {
+        if worker_impure("CBORDeserialize") {
+            return impure_err();
+        }
+        let path = match &a[0] {
+            Value::Str(s) => str_of(*s),
+            v => return one_arg_err("CBORDeserialize", "string", v),
+        };
+        let h = ev.host.borrow().clone();
+        if !h.exists(&path) {
+            return fail(format!("CBORDeserialize could not read {}: the file does not exist.", path));
+        }
+        match h.read_file(&path) {
+            Ok(b) => Cbor { b: &b, prefix: &format!("CBORDeserialize could not read {}", path), pos: 0, owed: 0 }.document(),
+            Err(e) => fail(format!("CBORDeserialize could not read {}: {}.", path, e)),
+        }
+    }));
+    // TLC lays the graph out with a library; there is nothing here that computes the same positions.
+    v.push(("SVG", "NodesOfDirectedMultiGraph", 0, false, |_, _| {
+        fail("SVG!NodesOfDirectedMultiGraph is not supported: TLC computes the positions with the graph layout library of its Java override.".into())
     }));
     // SVG (tlc2.overrides.SVG): an element as text, and two points computed in floating point.
     v.push(("SVG", "SVGElemToString", 0, false, |ev, a| svg_elem(ev, &a[0])));
