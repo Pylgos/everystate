@@ -362,6 +362,149 @@ struct RecFn {
     nslots: Cell<usize>,
     /// frames not in use, all slots cleared
     pool: RefCell<Vec<StateRef>>,
+    /// (set with the body) the definition as a loop over a set, when it has that shape
+    fold: OnceCell<Fold>,
+}
+/// A recursive definition that takes the elements of a set one at a time,
+///   `Op(.., S, ..) == IF S = {} THEN base ELSE LET x == CHOOSE x \in S : TRUE IN item + Op(.., S \ {x}, ..)`
+/// (for `+` any operator of two values that a standard module implements, such as `-`, `*`, `\o` and
+/// `Append`, but not one of the language's own, such as `\cup`; the call on either side, the other
+/// parameters passed on as they are, `S` not used elsewhere), evaluated as the loop it is: `item` for
+/// each element in the set's order, which is the order CHOOSE takes them in, `base`, and the operator
+/// from the last element back. No smaller set is built and no frame is taken per element. The parts are
+/// evaluated in the order and at the depths (`DEPTH_MAX`) of the calls they stand for.
+struct Fold {
+    /// `S`, as a use of the parameter evaluates it
+    set: CE,
+    /// the slot of `x`
+    x: usize,
+    base: CE,
+    item: CE,
+    op: &'static Builtin,
+    /// the call is the left operand
+    call_left: bool,
+}
+impl Fold {
+    /// The value of the call whose frame is `cx.f`, entered at depth `cd`. `body`: the definition as
+    /// compiled, for an `S` that is not a set with its elements at hand.
+    fn run(&self, cx: &Cx, body: &CE, cd: u32) -> R<Value> {
+        let s = match (self.set)(cx)? {
+            Value::Set(s) if s.reducible() => s,
+            _ => return body(cx),
+        };
+        let es = s.elems()?;
+        // (the call for the empty set at the end is this many calls further in)
+        if cd as usize + es.len() > DEPTH_MAX as usize {
+            return bail();
+        }
+        let at = |i: usize| -> R<Value> {
+            cx.ev.call_depth.set(cd + i as u32);
+            cx.f.set(self.x, es[i].clone());
+            (self.item)(cx)
+        };
+        let base = || {
+            cx.ev.call_depth.set(cd + es.len() as u32);
+            (self.base)(cx)
+        };
+        if self.call_left {
+            // Op(.., S \ {x}, ..) + item: the innermost call first
+            let mut acc = base()?;
+            for i in (0..es.len()).rev() {
+                let v = at(i)?;
+                acc = apply2(cx, self.op, acc, v)?;
+            }
+            return Ok(acc);
+        }
+        let mut items = Vec::with_capacity(es.len());
+        for i in 0..es.len() {
+            items.push(at(i)?);
+        }
+        let mut acc = base()?;
+        for v in items.into_iter().rev() {
+            acc = apply2(cx, self.op, v, acc)?;
+        }
+        Ok(acc)
+    }
+}
+/// `x op y` for a builtin operator of two values, as its compiled application computes it (`Comp::builtin`).
+#[inline]
+fn apply2(cx: &Cx, op: &'static Builtin, x: Value, y: Value) -> R<Value> {
+    if let (1 | 2, Value::Int(a), Value::Int(b)) = (op.arith, &x, &y) {
+        let r = if op.arith == 1 { a.checked_add(*b) } else { a.checked_sub(*b) };
+        if let Some(r) = r {
+            if (-2147483648..=2147483647).contains(&r) {
+                return Ok(Value::Int(r));
+            }
+        }
+    }
+    // (anything else, also a result out of range: the operator itself)
+    cx.ev.call_builtin(op, &[x, y])
+}
+/// The parts of a definition of the shape `Fold` evaluates.
+struct FoldShape {
+    /// which parameter is `S`
+    set: usize,
+    x: Name,
+    base: N,
+    item: N,
+    op: &'static Builtin,
+    call_left: bool,
+}
+fn fold_shape(d: &'static Def, body: N) -> Option<FoldShape> {
+    let local = |n: N, nm: Name| matches!(&n.e, E::App { name, args, r, .. } if args.is_empty() && *name == nm && matches!(r.get(), Res::Local));
+    let empty = |n: N| matches!(&n.e, E::Op(K::SetEnum, e) if e.is_empty());
+    fn mentions(n: N, nm: Name) -> bool {
+        if matches!(&n.e, E::App { name, r, .. } if *name == nm && matches!(r.get(), Res::Local)) {
+            return true;
+        }
+        let mut r = false;
+        for_children(n, &mut |c| r = r || mentions(c, nm));
+        r
+    }
+    // IF S = {} THEN base ELSE ..
+    let E::Op(K::If, a) = &body.e else { return None };
+    let E::Op(K::Eq, c) = &a[0].e else { return None };
+    let set = d.params.iter().position(|p| (local(&c[0], p.name) && empty(&c[1])) || (empty(&c[0]) && local(&c[1], p.name)))?;
+    let s = d.params[set].name;
+    // .. LET x == CHOOSE x \in S : TRUE IN ..
+    let E::Let { defs, body: step } = &a[2].e else { return None };
+    let [LetDef::Def(ld)] = &defs[..] else { return None };
+    let E::Choose { bound, body: any } = &ld.body.e else { return None };
+    let (_, from) = one_bound(bound)?;
+    let x = ld.name;
+    if !ld.params.is_empty() || !matches!(any.e, E::Bool(true)) || !local(from, s) || d.params.iter().any(|p| p.name == x) {
+        return None;
+    }
+    // .. item + Op(.., S \ {x}, ..)
+    let E::App { args: sides, r, .. } = &step.e else { return None };
+    let Res::Def(od) = r.get() else { return None };
+    let od = od.resolved();
+    let op = od.builtin.get()?;
+    // (the applications of the bag operators are compiled in ways of their own)
+    if sides.len() != 2 || op.lazy || op.ops != 0 || name_str(od.module).as_ref() == "Bags" {
+        return None;
+    }
+    let again = |n: N| -> bool {
+        let E::App { args, r, .. } = &n.e else { return false };
+        if !matches!(r.get(), Res::Def(rd) if std::ptr::eq(rd.resolved(), d)) || args.len() != d.params.len() {
+            return false;
+        }
+        args.iter().zip(&d.params).enumerate().all(|(i, (arg, p))| {
+            if i != set {
+                return local(arg, p.name);
+            }
+            matches!(&arg.e, E::Op(K::Diff, m) if local(&m[0], s) && matches!(&m[1].e, E::Op(K::SetEnum, e) if e.len() == 1 && local(&e[0], x)))
+        })
+    };
+    let call_left = again(&sides[0]);
+    if !call_left && !again(&sides[1]) {
+        return None;
+    }
+    let (base, item): (N, N) = (&a[1], &sides[if call_left { 1 } else { 0 }]);
+    if mentions(base, s) || mentions(item, s) {
+        return None;
+    }
+    Some(FoldShape { set, x, base, item, op, call_left })
 }
 impl RecFn {
     fn frame(&self) -> StateRef {
@@ -898,7 +1041,7 @@ fn locate(es: &[Value], e: &Value) -> Option<(usize, bool)> {
         let mid = (lo + hi) / 2;
         let c = match scalar_cmp(&es[mid], e) {
             Some(c) => c,
-            None => compare(&es[mid], e).ok()?,
+            None => compare_composite(&es[mid], e).ok()?,
         };
         match c {
             std::cmp::Ordering::Less => lo = mid + 1,
@@ -2073,16 +2216,28 @@ impl Comp {
             self.recs.insert(id, None);
             return None;
         }
-        let f = Rc::new(RecFn { body: OnceCell::new(), nslots: Cell::new(0), pool: RefCell::new(vec![]) });
+        let f = Rc::new(RecFn { body: OnceCell::new(), nslots: Cell::new(0), pool: RefCell::new(vec![]), fold: OnceCell::new() });
         // (noted before the body is compiled, for the calls inside it)
         self.recs.insert(id, Some(f.clone()));
         let saved = self.enter_fn();
         let mut inner = Rc::new(Sc { k: ScK::Root(None), next: None });
+        let mut slots = vec![];
         for (idx, p) in d.params.iter().enumerate() {
             let (slot, thunk) = (self.slot(), self.slot());
+            slots.push(slot);
             inner = push(&inner, ScK::Param { name: p.name, idx, slot, thunk });
         }
         let b = self.expr(body, &inner);
+        if let Some(sh) = fold_shape(d, body) {
+            let nfb = self.nfb;
+            let x = self.slot();
+            let base = self.expr(sh.base, &inner);
+            let item = self.expr(sh.item, &push(&inner, ScK::Slot { name: sh.x, slot: x }));
+            // (a part left to the tree-walker would be given the whole of `S` for the parameter)
+            if self.nfb == nfb {
+                let _ = f.fold.set(Fold { set: Comp::param(sh.set, slots[sh.set], false), x, base, item, op: sh.op, call_left: sh.call_left });
+            }
+        }
         f.nslots.set(self.nslots);
         self.leave_fn(saved);
         let _ = f.body.set(b);
@@ -2116,7 +2271,11 @@ impl Comp {
             let Some(body) = f.body.get() else { return bail() };
             let cd = enter_def(cx)?;
             let frame = f.frame();
-            let r = body(&Cx { f: &frame, call: Some((&call, cx)), ..*cx });
+            let inner = Cx { f: &frame, call: Some((&call, cx)), ..*cx };
+            let r = match f.fold.get() {
+                Some(fold) => fold.run(&inner, body, cd),
+                None => body(&inner),
+            };
             cx.ev.call_depth.set(cd - 1);
             if r.is_ok() {
                 f.release(frame);

@@ -364,6 +364,36 @@
   "generated": 1019,
   "distinct": 194
  },
+ "recursive-operators-over-a-set": {
+  "exit": 0,
+  "generated": 261,
+  "distinct": 65
+ },
+ "recursive-operator-over-a-set-error-outside-the-domain": {
+  "exit": 76,
+  "generated": 4,
+  "distinct": 4
+ },
+ "recursive-operator-over-a-set-error-not-a-set": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-over-a-set-error-overflow": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-over-a-set-error-element-of-another-kind": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "recursive-operator-over-a-set-error-step-with-the-call-on-the-left": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
  "recursive-operator-error-outside-the-domain": {
   "exit": 76,
   "generated": 4,

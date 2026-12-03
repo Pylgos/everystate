@@ -805,7 +805,78 @@ fn model_cmp(m: StrId, o: &Value) -> R<Ordering> {
 }
 
 /// Total order used for set normalization. Mirrors TLC's compareTo.
+#[inline]
 pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
+    match scalar_cmp(a, b) {
+        Some(c) => Ok(c),
+        None => compare_composite(a, b),
+    }
+}
+/// `compare` past two scalars of one kind (also for a caller that has looked with `scalar_cmp` itself, as
+/// the binary searches do: `compare` would look again). This only tells the kind of pair: two tuples
+/// and two records (the keys of functions, the elements of sets) are what a search compares most, and
+/// each has a function that calls nothing while the elements are scalars, so that it needs no frame.
+/// Never inlined: as a part of `bsearch` it cost every search over scalars 20% more instructions.
+#[inline(never)]
+pub fn compare_composite(a: &Value, b: &Value) -> R<Ordering> {
+    match (a, b) {
+        (Value::Tuple(x), Value::Tuple(y)) => tuple_cmp(x, y),
+        (Value::Record(x), Value::Record(y)) => record_cmp(x, y),
+        _ => compare_rest(a, b),
+    }
+}
+#[inline(never)]
+fn tuple_cmp(x: &Rc<TupleV>, y: &Rc<TupleV>) -> R<Ordering> {
+    if Rc::ptr_eq(x, y) {
+        return Ok(Ordering::Equal);
+    }
+    if x.len() != y.len() {
+        return Ok(x.len().cmp(&y.len()));
+    }
+    vals_cmp(&x.e, &y.e)
+}
+#[inline(never)]
+fn record_cmp(x: &Rc<RecordV>, y: &Rc<RecordV>) -> R<Ordering> {
+    if Rc::ptr_eq(x, y) {
+        return Ok(Ordering::Equal);
+    }
+    let n = x.names.len();
+    if n != y.names.len() {
+        return Ok(n.cmp(&y.names.len()));
+    }
+    if !Rc::ptr_eq(&x.names, &y.names) {
+        for i in 0..n {
+            if x.names[i] != y.names[i] {
+                return Ok(x.names[i].0.cmp(&y.names[i].0));
+            }
+        }
+    }
+    vals_cmp(&x.vals, &y.vals)
+}
+/// Two vectors of one length, element by element.
+#[inline(always)]
+fn vals_cmp(x: &[Value], y: &[Value]) -> R<Ordering> {
+    for (i, (p, q)) in x.iter().zip(y).enumerate() {
+        match scalar_cmp(p, q) {
+            Some(Ordering::Equal) => {}
+            Some(c) => return Ok(c),
+            None => return vals_cmp_from(x, y, i),
+        }
+    }
+    Ok(Ordering::Equal)
+}
+/// `vals_cmp` from element `from`, which is not a pair of scalars.
+#[inline(never)]
+fn vals_cmp_from(x: &[Value], y: &[Value], from: usize) -> R<Ordering> {
+    for (p, q) in x[from..].iter().zip(&y[from..]) {
+        let c = compare(p, q)?;
+        if c != Ordering::Equal {
+            return Ok(c);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+fn compare_rest(a: &Value, b: &Value) -> R<Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
         (Value::Str(x), Value::Str(y)) => Ok(x.0.cmp(&y.0)),
@@ -845,50 +916,8 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
             Ok(Ordering::Equal)
         }
         (Value::Set(_), _) => cmp_fail(a, b),
-        (Value::Tuple(x), Value::Tuple(y)) => {
-            if Rc::ptr_eq(x, y) {
-                return Ok(Ordering::Equal);
-            }
-            if x.len() != y.len() {
-                return Ok(x.len().cmp(&y.len()));
-            }
-            for i in 0..x.len() {
-                let c = match scalar_cmp(&x[i], &y[i]) {
-                    Some(c) => c,
-                    None => compare(&x[i], &y[i])?,
-                };
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        (Value::Record(x), Value::Record(y)) => {
-            if Rc::ptr_eq(x, y) {
-                return Ok(Ordering::Equal);
-            }
-            let n = x.names.len();
-            if n != y.names.len() {
-                return Ok(n.cmp(&y.names.len()));
-            }
-            if !Rc::ptr_eq(&x.names, &y.names) {
-                for i in 0..n {
-                    if x.names[i] != y.names[i] {
-                        return Ok(x.names[i].0.cmp(&y.names[i].0));
-                    }
-                }
-            }
-            for i in 0..n {
-                let c = match scalar_cmp(&x.vals[i], &y.vals[i]) {
-                    Some(c) => c,
-                    None => compare(&x.vals[i], &y.vals[i])?,
-                };
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
+        (Value::Tuple(x), Value::Tuple(y)) => tuple_cmp(x, y),
+        (Value::Record(x), Value::Record(y)) => record_cmp(x, y),
         (Value::Tuple(_) | Value::Record(_) | Value::Fcn(_), Value::Tuple(_) | Value::Record(_) | Value::Fcn(_)) => fcn_cmp(a, b),
         _ => cmp_fail(a, b),
     }
@@ -933,7 +962,15 @@ fn model_eq(m: StrId, o: &Value) -> R<bool> {
     Ok(false)
 }
 
+#[inline]
 pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
+    match scalar_cmp(a, b) {
+        Some(c) => Ok(c == Ordering::Equal),
+        None => val_eq_composite(a, b),
+    }
+}
+/// `val_eq` past two scalars of one kind.
+fn val_eq_composite(a: &Value, b: &Value) -> R<bool> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Ok(x == y),
         (Value::Str(x), Value::Str(y)) => Ok(x == y),
@@ -1079,7 +1116,7 @@ pub fn bsearch(arr: &[Value], v: &Value) -> R<Option<usize>> {
         let mid = (lo + hi) >> 1;
         let c = match scalar_cmp(&arr[mid as usize], v) {
             Some(c) => c,
-            None => compare(&arr[mid as usize], v)?,
+            None => compare_composite(&arr[mid as usize], v)?,
         };
         match c {
             Ordering::Equal => return Ok(Some(mid as usize)),
@@ -1205,7 +1242,7 @@ pub fn make_fcn_from_pairs(mut pairs: Vec<(Value, Value)>) -> R<Value> {
     for i in 1..pairs.len() {
         let c = match scalar_cmp(&pairs[i - 1].0, &pairs[i].0) {
             Some(c) => c,
-            None => compare(&pairs[i - 1].0, &pairs[i].0).unwrap_or(Ordering::Equal), // a failure is reported by the sort
+            None => compare_composite(&pairs[i - 1].0, &pairs[i].0).unwrap_or(Ordering::Equal), // a failure is reported by the sort
         };
         if c != Ordering::Less {
             sorted = false;

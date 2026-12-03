@@ -302,7 +302,7 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
                 let mid = (lo + hi) / 2;
                 let c = match scalar_cmp(&d0[mid], &d1[j]) {
                     Some(c) => c,
-                    None => compare(&d0[mid], &d1[j]).ok()?,
+                    None => compare_composite(&d0[mid], &d1[j]).ok()?,
                 };
                 match c {
                     Ordering::Less => lo = mid + 1,
@@ -351,7 +351,7 @@ fn bag_merge(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value], plus: bool)
     while i < d0.len() && j < d1.len() {
         let c = match scalar_cmp(&d0[i], &d1[j]) {
             Some(c) => c,
-            None => compare(&d0[i], &d1[j]).ok()?,
+            None => compare_composite(&d0[i], &d1[j]).ok()?,
         };
         match c {
             Ordering::Less => {
@@ -399,7 +399,7 @@ pub(crate) fn bag_one(b: &Value, e: &Value, plus: bool) -> Option<Value> {
         let mid = (lo + hi) / 2;
         let c = match scalar_cmp(&d0[mid], e) {
             Some(c) => c,
-            None => compare(&d0[mid], e).ok()?,
+            None => compare_composite(&d0[mid], e).ok()?,
         };
         match c {
             Ordering::Less => lo = mid + 1,
