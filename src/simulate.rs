@@ -806,6 +806,8 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     let res = &out.result;
     let code = crate::cli::exit_of(res);
     if json {
+        // (a postcondition after a violation is evaluated for what it does; the result is the violation)
+        crate::liveness::postconditions_after(model, res);
         rep.host.print(&format!("{}\n", sim_json(model, &out, &opts, false)));
         return code;
     }
@@ -826,6 +828,8 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     if out.summary {
         summary();
     }
+    // (TLC's simulator evaluates the postconditions after a violation here, after its statistics)
+    crate::cli::post_violation(rep, model, res);
     if out.final_progress {
         progress_line(rep, &out.stats);
     }

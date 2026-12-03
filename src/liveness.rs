@@ -6,7 +6,7 @@ use crate::checker::*;
 use crate::eval::*;
 use crate::intern::*;
 use crate::model::*;
-use crate::value::Value;
+use crate::value::{make_record, TupleV, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -560,6 +560,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                         return Ok(hit == 2);
                     }
                     let cur = self.state(s, false);
+                    self.checker.trace_here(s, &cur);
                     let v = self.eval_atom(*id, &cur, None)?;
                     self.state_cache[*id][s] = if v { 2 } else { 1 };
                     return Ok(v);
@@ -589,6 +590,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     None => self.state(self.e_to[e] as usize, true),
                 };
                 let cur = self.state(s, false);
+                c.trace_here(s, &cur);
                 let v = self.eval_atom(*id, &cur, Some(&next))?;
                 self.edge_cache[*id][e] = if v { 2 } else { 1 };
                 Ok(v)
@@ -1564,6 +1566,7 @@ impl OnflyGroup {
         let s = load(ck, sid);
         let mut stack: Vec<(u32, u32)> = vec![];
         for (p, parent) in cand {
+            ck.trace_here(sid, &s);
             if self.consistent(live, p, &s)? {
                 let m = self.add(sid, parent);
                 if self.to_sink[p as usize] {
@@ -1588,6 +1591,7 @@ impl OnflyGroup {
                         continue;
                     }
                     let us = if u == sid { s.clone() } else { load(ck, u) };
+                    ck.trace_here(u, &us);
                     if self.consistent(live, q, &us)? {
                         let m2 = self.add(u, m);
                         if self.to_sink[q as usize] {
@@ -1735,6 +1739,8 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             }
         }
     }
+    // (the last state a temporal property was evaluated in is not where anything else is)
+    model.ev.trace_at.take();
     if result.status == "ok" {
         if let Some(r) = check_postconditions(model, &checker) {
             result = r;
@@ -1747,7 +1753,37 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
 /// Evaluates the POSTCONDITIONs after a run without errors; returns the error result of the first
 /// one that does not hold.
 pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckResult> {
+    let (code, message) = eval_postconditions(model, None)?;
+    let mut result = checker.error(message, None);
+    result.code = Some(code);
+    Some(result)
+}
+
+/// Evaluates the POSTCONDITIONs after the violation `res` (a behaviour that violates an invariant or a
+/// property, or ends in a deadlock), with that behaviour as the value of `CounterExample`; returns
+/// TLC's message, and its code, for the first one that does not hold. The result of the run stays the
+/// violation. A postcondition may print, so this is called once the violation has been reported.
+/// (TLC: Worker.doPostCondition, LiveWorker, LiveCheck, ModelChecker.modelCheckImpl. After an error in
+/// the specification itself TLC evaluates no postcondition.)
+pub fn postconditions_after(model: &Model, res: &CheckResult) -> Option<(u32, String)> {
+    if model.postconditions.is_empty() || res.trace.is_none() || !matches!(res.status, "invariant" | "invariant-init" | "implied-init" | "action-property" | "deadlock" | "liveness") {
+        return None;
+    }
+    match counterexample_of(model, res) {
+        Ok(ce) => eval_postconditions(model, Some(ce)),
+        Err(e) => {
+            let pc = &model.postconditions[0];
+            Some((2405, format!("Evaluating postcondition {} at {} failed.\n{}", pc.pred.name, loc_str(&pc.loc, &pc.module), describe(&e))))
+        }
+    }
+}
+
+/// The POSTCONDITIONs in order, with `ce` as the value of `CounterExample` (None: the empty graph):
+/// the code and the message of the first that is not true.
+fn eval_postconditions(model: &Model, ce: Option<Value>) -> Option<(u32, String)> {
     let ev = model.ev;
+    *ev.counterexample.borrow_mut() = ce;
+    let mut found = None;
     for pc in &model.postconditions {
         let at = format!("{} at {}", pc.pred.name, loc_str(&pc.loc, &pc.module));
         ev.set_state(&StateData::blank(0), None);
@@ -1755,29 +1791,126 @@ pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckRes
         ev.prime_depth.set(0);
         ev.call_depth.set(0);
         match ev.eval(pc.pred.e, &pc.pred.ctx) {
-            Err(e) => {
-                let mut result = checker.error(format!("Evaluating postcondition {} failed.\n{}", at, describe(&e)), None);
-                result.code = Some(2405);
-                return Some(result);
+            Err(e) => found = Some((2405, format!("Evaluating postcondition {} failed.\n{}", at, describe(&e)))),
+            Ok(Value::Bool(true)) => continue,
+            Ok(_) if pc.possible => {
+                found = Some((
+                    2780,
+                    format!("The _POSSIBLE predicate {} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details.", at),
+                ))
             }
-            Ok(Value::Bool(true)) => {}
-            Ok(_) => {
-                let mut result;
-                if pc.possible {
-                    result = checker.error(
-                        format!("The _POSSIBLE predicate {} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details.", at),
-                        None,
-                    );
-                    result.code = Some(2780);
-                } else {
-                    result = checker.error(format!("Postcondition {} is false.", at), None);
-                    result.code = Some(2404);
-                }
-                return Some(result);
-            }
+            Ok(_) => found = Some((2404, format!("Postcondition {} is false.", at))),
         }
+        break;
     }
-    None
+    ev.counterexample.borrow_mut().take();
+    found
+}
+
+/// The states of the behaviour of `res`, as records.
+pub(crate) fn trace_records(model: &Model, res: &CheckResult) -> Rc<Vec<Value>> {
+    Rc::new(res.trace.iter().flatten().map(|t| model.ev.state_record(&t.state)).collect())
+}
+
+/// The ALIAS in state `i` of the behaviour of `res`, as TLC evaluates it to print that state: primed
+/// variables are those of the next state (of the state a lasso returns to; of the state itself at the
+/// end), TLCGet("level") is the position of the state and `Trace` the behaviour up to it. `recs`:
+/// `trace_records`. None without an ALIAS.
+pub(crate) fn eval_alias(model: &Model, res: &CheckResult, recs: &Rc<Vec<Value>>, i: usize) -> Option<R<Value>> {
+    let p = model.alias.as_ref()?;
+    let tr = res.trace.as_ref()?;
+    let t = &tr[i];
+    let nxt = match tr.get(i + 1) {
+        Some(n) => &n.state,
+        None => match res.loop_to {
+            Some(l) if l >= 0 && (l as usize) < tr.len() => &tr[l as usize].state,
+            _ => &t.state,
+        },
+    };
+    // (TLC, LiveWorker.printTrace: before the state where the cycle of a lasso starts, the behaviour
+    // it gives `Trace` ends one state early)
+    let start = match res.loop_to {
+        Some(l) if l >= 0 => l as usize,
+        _ => tr.len() - 1,
+    };
+    let upto = if res.status == "liveness" && !res.finite && i < start { i } else { i + 1 };
+    let ev = model.ev;
+    let level = ev.stats.level.replace(i as i64 + 1);
+    let at = ev.trace_at.replace(TraceAt::Upto(recs.clone(), upto));
+    ev.set_state(&t.state, Some(nxt));
+    ev.init_mode.set(false);
+    ev.prime_depth.set(0);
+    ev.call_depth.set(0);
+    ev.n_assigned.set(0);
+    let r = ev.eval(p.e, &p.ctx);
+    ev.trace_at.replace(at);
+    ev.stats.level.set(level);
+    Some(r)
+}
+
+/// An action as TLC's record of it (RecordValue of an Action): its name and where it is defined, and
+/// for an action with parameters their values and their names. None: the action TLC has no name for.
+fn action_record(model: &Model, a: Option<usize>) -> Value {
+    // (the names in the order in which TLC first uses them, which is the order of the fields)
+    let mut names = vec![str_id("name"), str_id("location")];
+    let inner: Vec<StrId> = ["beginLine", "beginColumn", "endLine", "endColumn", "module"].iter().map(|n| str_id(n)).collect();
+    let at = |l: &Loc, module: &str| make_record(&inner, vec![Value::Int(l[0] as i64), Value::Int(l[1] as i64), Value::Int(l[2] as i64), Value::Int(l[3] as i64), Value::Str(str_id(module))]);
+    let a = match a {
+        Some(a) => &model.actions[a],
+        None => return make_record(&names, vec![Value::Str(str_id("UnnamedAction")), at(&[0; 4], "--TLA+ BUILTINS--")]),
+    };
+    let mut vals = vec![Value::Str(str_id(&a.name)), at(&a.loc, &a.module)];
+    if !a.param_vals.is_empty() {
+        let params: Vec<StrId> = a.param_vals.iter().map(|(n, _)| str_id(n)).collect();
+        names.push(str_id("context"));
+        vals.push(make_record(&params, a.param_vals.iter().map(|(_, v)| v.clone()).collect()));
+        names.push(str_id("parameters"));
+        vals.push(Value::Tuple(TupleV::rc(params.iter().map(|n| Value::Str(*n)).collect())));
+    }
+    make_record(&names, vals)
+}
+
+/// TLC's CounterExample of the violation `res` (tlc2.value.impl.CounterExample): the states of its
+/// behaviour, each with its position, and its steps, each with its action. A lasso has the step that
+/// closes it, and a behaviour that ends in stuttering a step from its last state to itself, by the
+/// action that led there. A state is what the ALIAS makes of it where TLC applies the ALIAS: in a
+/// behaviour that ended the search, not in a lasso and not in an initial state that violates.
+fn counterexample_of(model: &Model, res: &CheckResult) -> R<Value> {
+    let tr: &[TraceStep] = res.trace.as_deref().unwrap_or(&[]);
+    let lasso = res.status == "liveness" && !res.finite;
+    let recs = trace_records(model, res);
+    let aliased = !lasso && !matches!(res.status, "invariant-init" | "implied-init");
+    let shown = |i: usize| -> Value {
+        if !aliased {
+            return recs[i].clone();
+        }
+        match eval_alias(model, res, &recs, i) {
+            Some(Ok(v @ Value::Record(_))) => v,
+            Some(Err(e)) => match &*e {
+                // (as in the state printed: the variables and the error)
+                Fail::Tla(t) => {
+                    let mut names: Vec<StrId> = model.vars.iter().map(|v| str_id(&v.name.to_string())).collect();
+                    let mut vals = tr[i].state.snapshot(names.len());
+                    names.push(str_id("_ALIASEvalError"));
+                    vals.push(Value::Str(str_id(&t.msg)));
+                    make_record(&names, vals)
+                }
+                _ => recs[i].clone(),
+            },
+            _ => recs[i].clone(),
+        }
+    };
+    let nodes: Vec<Value> = (0..tr.len()).map(|i| Value::Tuple(TupleV::rc(vec![Value::Int(i as i64 + 1), shown(i)]))).collect();
+    let step = |from: usize, a: Option<usize>, to: usize| Value::Tuple(TupleV::rc(vec![nodes[from].clone(), action_record(model, a), nodes[to].clone()]));
+    let mut steps: Vec<Value> = (1..tr.len()).map(|i| step(i - 1, tr[i].action, i)).collect();
+    if lasso && !tr.is_empty() {
+        let last = tr.len() - 1;
+        steps.push(match res.loop_to {
+            Some(l) if l >= 0 && (l as usize) < tr.len() => step(last, res.loop_action, l as usize),
+            _ => step(last, tr[last].action, last),
+        });
+    }
+    crate::stdlib::counterexample(nodes, steps)
 }
 
 /// The temporal formulas of a model, normalised once so that many small graphs (the behaviours of

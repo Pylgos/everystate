@@ -37,7 +37,8 @@ cli.rs, main.rs: the command; wasm.rs, wasm/: the WebAssembly build; bin/everyst
 `liveness::model_check` is the entry point for a normal run: it builds a `Checker`, normalises the
 temporal formulas first (so errors in them are reported before the search), runs the search, checks
 liveness on the recorded graph if there are temporal properties (during the search too, see "Liveness
-checking"), then the POSTCONDITIONs.
+checking"), then, after a run without a violation, the POSTCONDITIONs. After a violation they are
+evaluated by whoever reports it (see "Trace, CounterExample and the postconditions").
 
 The core never touches files, the clock or processes directly. It asks a `Host` (`host.rs`), so the same
 code runs natively (`NativeHost`) and as WebAssembly.
@@ -103,7 +104,7 @@ the string table and the settings as well as for the memory.
 | `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. |
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |
 | `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
-| `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`). |
+| `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
 | `src/simulate.rs` | `-simulate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns). |
@@ -344,7 +345,8 @@ loop body of `Checker::search`, flat and not; `expand_ids` the search on ids, ea
 `StepMemo`), against a fingerprint set
 they only read, and report candidates. Anything that is not the plain path (a violation, an error, a
 deadlock, an operator whose effect depends on exploration order) is not handled by workers: the state is
-handed back and the sequential loop re-expands it. Workers start when the search does, load the
+handed back and the sequential loop re-expands it. (A model that reads `Trace` gets no parallel level
+at all: see "Trace, CounterExample and the postconditions".) Workers start when the search does, load the
 specification while the first levels run on one thread, and take the main thread's measurements of which
 units pay (`Plans::verdicts`, `adopt`). A level goes to them when it has at least 512 states, or 64
 (`EVERYSTATE_PAR_MIN`) once the search has run for 50 ms.
@@ -386,9 +388,9 @@ So unless something else will read the states, the search does not keep them (`C
   met with that fingerprint; a state is told apart from another with the same VIEW or under SYMMETRY
   by coming first, and from one outside a CONSTRAINT by being inside it.
 - **When states are kept instead.** With the recorded graph (temporal properties, `-dump`), with a state
-  store, and when the initial predicate, an action, a constraint or the VIEW may have an effect
+  store, when the initial predicate, an action, a constraint or the VIEW may have an effect
   (`compile::may_have_effect`: Print, TLCSet, a file, a random choice), since taking a step again would
-  repeat it.
+  repeat it, and in a model that reads `Trace` (below), which may ask for any state's ancestors.
 - **The states of a recorded graph** are all kept and read again in any order, so they are kept small:
   as rows of value ids in `Checker::store` (`Checker::rows`), four bytes per variable, with every
   distinct value once in the table of `hashcons`; `states` holds the placeholder for them and
@@ -404,6 +406,46 @@ So unless something else will read the states, the search does not keep them (`C
   set was given, and `rebuild_trace` applies the tests the search applies before it stores a state
   (constraints, action constraints, then the fingerprint). `test/cli.test.ts` compares rebuilt traces
   with those of a search that keeps every state.
+
+## Trace, CounterExample and the postconditions
+
+`TLCExt!Trace` is the behaviour from an initial state to the state the evaluator is in, a sequence of
+records. The evaluator does not know the search, so whoever evaluates something in a state of a
+behaviour says which behaviour that is (`Evaluator::trace_at`, `TraceAt` in `eval.rs`):
+
+- **The search.** `Init` while the initial states are computed and checked: the behaviour is the
+  state. `At` state `sid` for everything evaluated while state `sid` is expanded
+  (`Checker::trace_here`). There the evaluator is either in that state (an action, an action
+  constraint, an action property), and the behaviour is the one the search found to it, by the parent
+  links; or in a successor of it (a constraint or an invariant on a state just found, anything under
+  a prime), and the behaviour is that one followed by the successor. The two are told apart by the
+  identity of the state. That is what TLC gives (`TLCExt.getTrace`), except where its answer depends
+  on what it evaluated before (CONFORMANCE.md).
+- **Temporal properties** set `At` for each state they evaluate a predicate in (`liveness.rs`,
+  `eval_le`, `OnflyGroup::step`). **An ALIAS** is evaluated with the behaviour that is printed, up to
+  its state (`liveness::eval_alias`, `TraceAt::Upto`).
+- **Elsewhere** (simulation, conformance) nothing is set and `Trace` is an error. In a state with an
+  unassigned variable (a postcondition, an assumption, the initial predicate before its last
+  assignment) it is TLC's error.
+- **What it reads** is `TraceLog`: every numbered state with its parent, appended where the search
+  numbers a state (`Checker::log_state`). It exists only for a model that can reach `Trace`
+  (`compile::reads_trace`, `Checker::tlog`). Such a model keeps its states, is searched on values
+  (not `idmode`) and by one worker (`Par::ready` gives up, with a note): the search on ids and the
+  workers number states they never build. The search stops if a state was numbered without
+  `log_state`, since every later `Trace` would be another state's.
+- `Trace` calls `worker_impure` and counts as a read of the state (rule 2); TLCExt is not a pure
+  module, so nothing that reads it is compiled, cached or remembered by `StepMemo`.
+
+`TLCExt!CounterExample` is the empty graph except in a POSTCONDITION after a violation. TLC evaluates
+the postconditions then too, once it has printed the violation, with the behaviour as
+`CounterExample` (`liveness::postconditions_after`, `counterexample_of`: the states with their
+positions, the steps with TLC's record of their action, the step that closes a lasso; the states as
+the ALIAS shows them where TLC applies it). A postcondition may print, so the call is made where the
+violation has been printed: in `cli::report` after the trace (twice for a deadlock that also completes
+a temporal counterexample), in simulation after its statistics, and before the result line with
+`-json` and in the WebAssembly API. A postcondition that does not hold is reported; the result of the
+run stays the violation. After an error in the specification (an evaluation that fails, an assumption)
+none is evaluated, as in TLC.
 
 ## The state store
 
@@ -537,11 +579,15 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
   `state_at` reads all three (and the parallel search's bytes), and gives the placeholder for a state
   that was released ("Which states are kept"). With `rows` the parallel search must have made every
   state a row (`Par::to_rows`) before the sequential loop expands or stores one: `Par::materialize`
-  does, wherever it hands a level back.
+  does, wherever it hands a level back. A place that numbers a state in a model that reads `Trace`
+  also calls `log_state`.
 - **The recorded graph** (`Steps`): `begin` is called once for every expanded state, in the order of the
   state numbers, by the loop of `Checker::search` and by `par::merge_state`, and `push_real` once per
   step when the real successor states are kept. `liveness::build_graph` and `eval_le` rely on it: with
   real successor states the edges of a state are its recorded steps in their order, then stuttering.
+- **Where something is evaluated in a state of a behaviour**: outside the expansion of a state by
+  `Checker::search`, say which behaviour leads there (`trace_here`), or `Trace` is that of the last
+  place that did.
 - **The statements of the state store** (`store::sql`) are listed in `test/store.test.ts`, which fails
   on any other statement.
 

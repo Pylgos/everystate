@@ -368,5 +368,65 @@
   "exit": 12,
   "generated": 4,
   "distinct": 3
+ },
+ "issue60-trace-in-an-invariant": {
+  "exit": 0,
+  "generated": 10,
+  "distinct": 7
+ },
+ "issue60-trace-ends-the-search": {
+  "exit": 12,
+  "generated": 8,
+  "distinct": 6
+ },
+ "issue60-trace-in-a-constraint": {
+  "exit": 0,
+  "generated": 10,
+  "distinct": 5
+ },
+ "issue60-trace-in-an-action-constraint": {
+  "exit": 0,
+  "generated": 10,
+  "distinct": 5
+ },
+ "issue60-trace-in-an-action-property": {
+  "exit": 0,
+  "generated": 10,
+  "distinct": 7
+ },
+ "issue60-trace-with-a-view": {
+  "exit": 0,
+  "generated": 8,
+  "distinct": 5
+ },
+ "issue60-trace-in-a-temporal-property": {
+  "exit": 13,
+  "generated": 10,
+  "distinct": 7
+ },
+ "issue60-trace-in-an-action": {
+  "exit": 0,
+  "generated": 6,
+  "distinct": 6
+ },
+ "issue60-trace-is-the-history": {
+  "exit": 0,
+  "generated": 1092,
+  "distinct": 1092
+ },
+ "issue60-trace-is-the-history-in-a-constraint": {
+  "exit": 0,
+  "generated": 1092,
+  "distinct": 1092
+ },
+ "issue60-trace-is-the-history-under-a-prime": {
+  "exit": 0,
+  "generated": 1092,
+  "distinct": 1092
+ },
+ "issue60-counterexample-during-the-search": {
+  "exit": 0,
+  "generated": 3,
+  "distinct": 3
  }
 }

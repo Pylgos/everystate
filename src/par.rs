@@ -1638,6 +1638,11 @@ impl Par {
         if self.off || n < self.cfg.min_frontier || !(self.cfg.eager || n >= BIG_LEVEL || ck.ev.host.borrow().now_ms() - self.t0 >= 50.0) {
             return false;
         }
+        if ck.reads_trace() {
+            // (its value is the order of the search, and it may be asked for in any state)
+            self.give_up(ck, events, "the specification reads Trace");
+            return false;
+        }
         if self.engine.is_none() {
             let ts = ck.ev.host.borrow().now_ms();
             let started = match self.starting.take() {

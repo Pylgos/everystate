@@ -792,6 +792,8 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
     }
     if json {
+        // (a postcondition after a violation is evaluated for what it does; the result is the violation)
+        crate::liveness::postconditions_after(&model, &res);
         host.print(&format!("{}\n", result_json(&model, &res, false)));
         return exit_of(&res);
     }
@@ -804,20 +806,15 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
 
 /// ALIAS: the text TLC prints for a trace state when the configuration names an alias
 /// (Tool.evalAlias and RecordValue.PrintTLCState).  `Ok(None)`: print the plain state.
-/// `Err`: formatting threw, with the Java exception class and message.
-fn alias_text(model: &Model, cur: &StateRef, nxt: &StateRef) -> Result<Option<String>, (String, String)> {
-    let p = match &model.alias {
-        Some(p) => p,
-        None => return Ok(None),
+/// `Err`: formatting threw, with the Java exception class and message. `value`: what the alias
+/// evaluated to in the state `cur` (`liveness::eval_alias`).
+fn alias_text(model: &Model, cur: &StateRef, value: Option<R<crate::value::Value>>) -> Result<Option<String>, (String, String)> {
+    let (p, value) = match (&model.alias, value) {
+        (Some(p), Some(v)) => (p, v),
+        _ => return Ok(None),
     };
-    let ev = crate::eval::ev();
-    ev.set_state(cur, Some(nxt));
-    ev.init_mode.set(false);
-    ev.prime_depth.set(0);
-    ev.call_depth.set(0);
-    ev.n_assigned.set(0);
     let mut fields: Vec<(String, crate::value::Value)> = vec![];
-    match ev.eval(p.e, &p.ctx) {
+    match value {
         Ok(crate::value::Value::Record(r)) => {
             // TLC prints the fields in the order of the record constructor, not sorted
             let mut order: Vec<StrId> = vec![];
@@ -890,24 +887,14 @@ fn alias_text(model: &Model, cur: &StateRef, nxt: &StateRef) -> Result<Option<St
 fn print_trace(rep: &Reporter, model: &Model, res: &CheckResult) {
     if let Some(tr) = &res.trace {
         let init_label = rep.init_label.borrow();
+        // (what `Trace` is made of in an ALIAS)
+        let recs = if model.alias.is_some() { crate::liveness::trace_records(model, res) } else { Default::default() };
         for (i, t) in tr.iter().enumerate() {
             let label = match (&*init_label, i) {
                 (Some(l), 0) => l.clone(),
                 _ => action_label(if i == 0 { None } else { t.action.map(|a| &model.actions[a]) }),
             };
-            // the successor used for primed variables in an ALIAS: the next trace state, the state the
-            // lasso returns to, or the state itself
-            let nxt = match tr.get(i + 1) {
-                Some(n) => &n.state,
-                None => match res.loop_to {
-                    Some(l) if l >= 0 && (l as usize) < tr.len() => &tr[l as usize].state,
-                    _ => &t.state,
-                },
-            };
-            // (TLCGet("level") in an ALIAS is the position of the state in the trace, as in TLC)
-            let level = model.ev.stats.level.replace(i as i64 + 1);
-            let alias = alias_text(model, &t.state, nxt);
-            model.ev.stats.level.set(level);
+            let alias = alias_text(model, &t.state, crate::liveness::eval_alias(model, res, &recs, i));
             let text = match alias {
                 Ok(Some(x)) => x,
                 Ok(None) => state_text(model, &t.state),
@@ -922,6 +909,15 @@ fn print_trace(rep: &Reporter, model: &Model, res: &CheckResult) {
             };
             rep.msg(2217, 4, &format!("{}: {}\n{}", i + 1, label, text));
         }
+    }
+}
+
+/// The POSTCONDITIONs after the violation `res`, which has been reported: TLC evaluates them then, with
+/// the behaviour as `CounterExample`, and reports the first that does not hold. The exit status stays
+/// that of the violation.
+pub(crate) fn post_violation(rep: &Reporter, model: &Model, res: &CheckResult) {
+    if let Some((code, m)) = crate::liveness::postconditions_after(model, res) {
+        rep.msg(code, 1, &m);
     }
 }
 
@@ -970,6 +966,12 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
     };
     let first_state = || res.trace.as_ref().map(|t| state_text(model, &t[0].state)).unwrap_or_default();
     let name = res.name.as_deref().unwrap_or("undefined");
+    // (simulation evaluates the postconditions after its statistics: simulate.rs)
+    let post = |r: &CheckResult| {
+        if rep.init_label.borrow().is_none() {
+            post_violation(rep, model, r);
+        }
+    };
     match res.status {
         "ok" => {
             let p = res.distinct as f64 * ((res.generated as f64 - res.distinct as f64) / 18446744073709551616.0);
@@ -990,10 +992,12 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         }
         "invariant-init" => {
             rep.msg(2107, 1, &format!("Invariant {} is violated by the initial state:\n{}", name, first_state()));
+            post(res);
             return;
         }
         "implied-init" => {
             rep.msg(2108, 1, &format!("Property {} is violated by the initial state:\n{}", name, first_state()));
+            post(res);
             return;
         }
         "invariant" => rep.msg(2110, 1, &format!("Invariant {} is violated.", name)),
@@ -1005,6 +1009,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
             print_trace(rep, model, res);
             if res.finite {
                 // found during the search: the behaviour ends in its last state (TLC prints no stuttering line)
+                post(res);
                 summary();
                 return;
             }
@@ -1023,6 +1028,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
             if rep.init_label.borrow().is_some() {
                 return; // simulation prints its own statistics
             }
+            post(res);
             rep.msg(2267, 0, &format!("Finished checking temporal properties in 00s at {}", rep.now()));
             if rep.tool {
                 progress_line();
@@ -1056,11 +1062,13 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
     if res.trace.as_ref().map_or(false, |t| !t.is_empty()) {
         rep.msg(2121, 1, "The behavior up to this point is:");
         print_trace(rep, model, res);
+        post(res);
     }
     if let Some(a) = &res.also {
         rep.msg(2116, 1, "Temporal properties were violated.\n");
         rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
         print_trace(rep, model, a);
+        post(a);
     }
     if let Some(cs) = &res.call_stack {
         rep.msg(2103, 1, &format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{}", cs));

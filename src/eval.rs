@@ -521,6 +521,39 @@ pub enum RegKey {
     Str(StrId),
 }
 
+/// What `Trace` reads: the states the search has found, by their number, each with the number of the
+/// state it was first reached from (u32::MAX: an initial state). Kept only for a model that uses
+/// `Trace` (`Checker::tlog`).
+#[derive(Default)]
+pub struct TraceLog {
+    steps: RefCell<Vec<(u32, StateRef)>>,
+}
+impl TraceLog {
+    pub fn push(&self, parent: u32, s: &StateRef) {
+        self.steps.borrow_mut().push((parent, s.clone()));
+    }
+    pub fn len(&self) -> usize {
+        self.steps.borrow().len()
+    }
+}
+
+/// Which behaviour leads to the state the evaluator is in, for `Trace`.
+#[derive(Default)]
+pub enum TraceAt {
+    /// nothing says (simulation, trace conformance): `Trace` is an error
+    #[default]
+    Unknown,
+    /// an initial state: the behaviour is that state
+    Init,
+    /// The search is at state `id` of `log`, which is the state `here`. In any other state the evaluator
+    /// is in a successor of it (under a prime, in a constraint or an invariant on a state just found):
+    /// the behaviour is the one to `here`, then that state.
+    At { log: Rc<TraceLog>, id: u32, here: StateRef },
+    /// an ALIAS on a state of a counterexample: the records of the counterexample's states, and how
+    /// many of them, from the first, are the behaviour
+    Upto(Rc<Vec<Value>>, usize),
+}
+
 pub struct Evaluator {
     pub nvars: Cell<usize>,
     pub var_names: RefCell<Vec<Name>>,
@@ -552,6 +585,10 @@ pub struct Evaluator {
     pub trace_stack: RefCell<Vec<N>>,
     /// lazily built records for TLCGet("spec")
     pub spec_info: RefCell<Option<Box<dyn Fn() -> R<Value>>>>,
+    /// what `Trace` is where the evaluator is now; whoever evaluates on a state of a behaviour sets it
+    pub trace_at: RefCell<TraceAt>,
+    /// a POSTCONDITION after a violation: the value of `CounterExample` (None: the empty graph)
+    pub counterexample: RefCell<Option<Value>>,
     pub rng: Cell<u64>,
     pub(crate) at: Name,
     lambda: Name,
@@ -603,6 +640,8 @@ impl Evaluator {
             tracing: Cell::new(false),
             trace_stack: RefCell::new(Vec::new()),
             spec_info: RefCell::new(None),
+            trace_at: RefCell::new(TraceAt::Unknown),
+            counterexample: RefCell::new(None),
             rng: Cell::new(0x9E3779B97F4A7C15),
             at: name("@"),
             lambda: name("LAMBDA"),
@@ -636,6 +675,66 @@ impl Evaluator {
     pub fn set_state(&self, cur: &StateRef, nxt: Option<&StateRef>) {
         *self.cur.borrow_mut() = cur.clone();
         *self.nxt.borrow_mut() = nxt.cloned();
+    }
+
+    /// A state as the record of its variables (TLC's RecordValue of a state).
+    pub fn state_record(&self, s: &StateRef) -> Value {
+        let names: Vec<StrId> = self.var_names.borrow().iter().map(|v| str_id(&name_str(*v))).collect();
+        if names.is_empty() {
+            return empty_tuple();
+        }
+        make_record(&names, s.snapshot(names.len()))
+    }
+
+    /// TLCExt!Trace (TLCExt.getTrace): the behaviour from an initial state to the state the evaluator
+    /// is in, as a sequence of records. During the search that is the behaviour by which the state
+    /// being expanded was first reached, followed by the state the evaluator is in when that is another
+    /// one (see `TraceAt`).
+    pub fn trace(&self) -> R<Value> {
+        let at = self.trace_at.borrow();
+        if let TraceAt::Upto(recs, n) = &*at {
+            return Ok(Value::Tuple(TupleV::rc(recs[..*n].to_vec())));
+        }
+        let cur = self.cur.borrow().clone();
+        let nv = self.nvars.get();
+        if !cur.all_defined(nv) {
+            // (TLC sorts the names as text)
+            let mut missing: Vec<String> = self.var_names.borrow().iter().enumerate().filter(|(i, _)| cur.is_undef(*i)).map(|(_, v)| v.to_string()).collect();
+            missing.sort();
+            return eval_err(format!(
+                "Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.TupleValue tlc2.module.TLCExt.getTrace(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel) throws java.io.IOException,\nbut it produced the following error:\nIn evaluating TLCExt!Trace, the state is not completely specified yet (variable{} {} undefined).",
+                if missing.len() > 1 { "s" } else { "" },
+                missing.join(", ")
+            ));
+        }
+        let unknown = || eval_err("Trace is not available in this context.".into());
+        let mut out: Vec<Value> = vec![];
+        match &*at {
+            TraceAt::Init => {}
+            TraceAt::At { log, id, here } => {
+                let steps = log.steps.borrow();
+                let mut i = *id;
+                loop {
+                    let (parent, s) = match steps.get(i as usize) {
+                        Some(x) => x,
+                        None => return unknown(),
+                    };
+                    out.push(self.state_record(s));
+                    if *parent == u32::MAX {
+                        break;
+                    }
+                    i = *parent;
+                }
+                out.reverse();
+                // (under a prime the state is a successor also when a step leads back to the same state)
+                if Rc::ptr_eq(&cur, here) && self.prime_depth.get() == 0 {
+                    return Ok(Value::Tuple(TupleV::rc(out)));
+                }
+            }
+            _ => return unknown(),
+        }
+        out.push(self.state_record(&cur));
+        Ok(Value::Tuple(TupleV::rc(out)))
     }
     #[inline]
     fn cur_id(&self) -> u64 {
