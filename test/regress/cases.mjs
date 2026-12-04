@@ -292,4 +292,8 @@ Next == x < 3 /\\ x' = x + 1`) })),
   { name: 'issue63-many-combinations-violated', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y /\\ ~(x = 39 /\\ y = 37 /\\ x' = 40)") },
   { name: 'issue63-many-combinations-quiet-violated', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0 /\\ ~(x = 39 /\\ y = 37)", 'x') },
   ...evalErrors, ...javaErrors, ...incomplete,
+  // `f @@ g` over keys that are all numbers or all strings is one merging pass, any other keys are sorted:
+  // the first function's value stands for a key of both, and the result is a tuple or a record when its
+  // domain says so (the search builds each function by `@@` and by a constructor: they must be one state)
+  { name: 'function-merge', file: 'FcnMerge.tla' },
 ];

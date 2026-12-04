@@ -1267,6 +1267,36 @@ pub fn make_fcn_from_pairs(mut pairs: Vec<(Value, Value)>) -> R<Value> {
     }
     Ok(make_fcn(&dom, vals))
 }
+/// The function with the pairs of two functions, given their domains (sorted, as every domain is) and
+/// values, where the first one's value stands for a key of both: what `make_fcn_from_pairs` makes of the
+/// first one's pairs followed by the second's, in one merging pass instead of a sort. Only when every key
+/// is an integer or every key is a string, whose order cannot fail; None otherwise.
+pub fn make_fcn_merged(d0: &[Value], v0: &[Value], d1: &[Value], v1: &[Value]) -> Option<Value> {
+    let ints = matches!(d0.first()?, Value::Int(_));
+    if !d0.iter().chain(d1).all(|k| if ints { matches!(k, Value::Int(_)) } else { matches!(k, Value::Str(_)) }) {
+        return None;
+    }
+    let mut dom: Vec<Value> = Vec::with_capacity(d0.len() + d1.len());
+    let mut vals: Vec<Value> = Vec::with_capacity(d0.len() + d1.len());
+    let (mut i, mut j) = (0, 0);
+    while i < d0.len() && j < d1.len() {
+        let c = scalar_cmp(&d0[i], &d1[j])?;
+        if c == Ordering::Greater {
+            dom.push(d1[j].clone());
+            vals.push(v1[j].clone());
+        } else {
+            dom.push(d0[i].clone());
+            vals.push(v0[i].clone());
+            i += 1;
+        }
+        j += (c != Ordering::Less) as usize;
+    }
+    dom.extend_from_slice(&d0[i..]);
+    vals.extend_from_slice(&v0[i..]);
+    dom.extend_from_slice(&d1[j..]);
+    vals.extend_from_slice(&v1[j..]);
+    Some(make_fcn_owned(dom, vals))
+}
 pub fn make_record(names: &[StrId], vals: Vec<Value>) -> Value {
     let mut idx: Vec<usize> = (0..names.len()).collect();
     idx.sort_by_key(|&i| names[i].0);

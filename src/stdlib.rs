@@ -719,6 +719,10 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         if d0.is_empty() {
             return Ok(a[1].clone());
         }
+        // (the usual `(k :> v) @@ f` over numbers or strings needs no sort: both domains are in order)
+        if let Some(f) = make_fcn_merged(&d0, v0, &d1, v1) {
+            return Ok(f);
+        }
         // first function wins: list its pairs first; make_fcn_from_pairs keeps the first of equal keys (stable sort)
         let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(d0.len() + d1.len());
         for i in 0..d0.len() {
