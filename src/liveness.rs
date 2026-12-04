@@ -2207,6 +2207,10 @@ fn same_ctx(ev: &Evaluator, a: &C, b: &C) -> bool {
                     _ => return false,
                 }
             }
+            // the same LET definition: its value is decided by the definition and the bindings after
+            // it, which the loop goes on to compare (Quint output wraps every action in a LET)
+            (Bind::LetLazy { d: p, .. }, Bind::LetLazy { d: q, .. }) if std::ptr::eq(*p, *q) => {}
+            (Bind::LetOp(p), Bind::LetOp(q)) if std::ptr::eq(*p, *q) => {}
             _ => return false,
         }
         a = x.next.clone();
