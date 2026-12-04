@@ -1041,3 +1041,33 @@ issue 60 hold TLC's output.
   and for an initial state. Where no violation is bound (anywhere but these calls) it is the empty graph.
   The fields print in the order `state`, `action` because `_TLCTrace.tla`, which TLC always loads, names
   `state` first (with `-tool` it is the other way round).
+
+## 14. `-generate` (`TI/Tool.java` `PROBABILISTIC`)
+
+Read from the code and then run (TLC of 6 November 2026); `test/simulate.test.ts` holds TLC's counts and output.
+
+- `-generate` takes the arguments of `-simulate` and sets the property `tlc2.tool.impl.Tool.probabilistic`
+  (`tlc2/TLC.java:467-471`); the run is a simulation in every other respect (banner, statistics, `-depth`, `-seed`,
+  `-aril`, exit status). `TLCGet("config").mode` is `"generate"` (`T/Simulator.java:982`).
+- The simulation worker is the functor that receives the successors (`T/SimulationWorker.java:554-623`,
+  `addElement`): every successor made is counted and checked (complete, invariants, action properties) and is
+  kept if it is inside the constraints. `hasStates` (`:625`) is true once one is kept.
+- With the property set, `getNextStates` goes through the choices of an action in a random order and returns as
+  soon as `hasStates`: the disjuncts from a random one on by a stride that is a random prime
+  (`TI/Tool.java:1201-1213`; a chain of infix `\/` is nested binary applications, so `a \/ b \/ c` chooses
+  between `a \/ b` and `c` first), the contexts of `\E` with each bound set in a random order, the first variable
+  changing fastest (`:1224-1234`, `TI/ContextEnumerator.java`), the elements of `x' \in S` (`:1442-1453`) and
+  the subsets of `x' \subseteq S` (`:1394-1404`). After a random pass over the set of `x' \in S` or
+  `x' \subseteq S` that kept nothing, control falls into the ordinary loop and the set is gone through a second
+  time, in order (`:1455-1461`, `:1406-1412`); the successors are counted and checked again. `CASE` throws
+  `UnsupportedOperationException` (`:1324-1328`); it is reached only while some variable is unassigned, because
+  a conjunct that comes when all are assigned is evaluated as a predicate (`:1006-1017`). `ENABLED` is another
+  code path and is not affected.
+- The random order of a set (`V/EnumerableValue.java:127-208`, `SubsetEnumerator`): indices
+  `x := (a * x + c) % m`, values `>= n` skipped, from a random `x < n`; `m` is the smallest number `>= max(n, 9)`
+  that is neither a multiple of 4 nor square-free, `a` the product of the prime factors of `m` plus 1
+  (`:225-248`), `c` a random one of `tlc2/util/RandomGenerator.java`'s primes, which are the 1341 primes from
+  1277011 to 1295953. The orders it gives are few (for `n = 5`: six cyclic orders), so what follows an element
+  is not uniform: of five, index 2 or 4 follows index 0 two times in three.
+- The actions are tried as in `-simulate`: from a random one on by a random prime stride, until one has kept a
+  successor (`T/SimulationWorker.java:677-691`); "Deadlock reached" when none has (`:692-697`).

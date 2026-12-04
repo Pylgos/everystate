@@ -1,5 +1,5 @@
-// Simulation mode (-simulate) of the native binary: output layout, options, reproducibility, and above
-// all soundness. Every trace a simulation reports is replayed here against the state graph that
+// Simulation mode (-simulate, -generate) of the native binary: output layout, options, reproducibility,
+// and above all soundness. Every trace a simulation reports is replayed here against the state graph that
 // exhaustive checking writes with -dump: its first state must be an initial state of that graph and
 // every step one of its edges, by the action the trace names.
 import { test } from 'node:test';
@@ -290,7 +290,129 @@ test('options: the java stand-in, file=, and the errors TLC gives for bad values
   bad(['-simulate', '-seed', '1.5'], /^Error: An integer for seed required\. But encountered 1\.5\n/);
   bad(['-simulate', '-aril'], /^Error: An integer for aril required\. But encountered Bounded\n/);
   bad(['-simulate', 'file=x'], /^Error: You need to specify a 'num' argument when using the 'file' argument/);
-  bad(['-generate'], /-generate .* is not supported/);
+  bad(['-generate', '-depth', 'x'], /^Error: An integer for trace length required\. But encountered x\n/);
+  bad(['-generate', 'file=x'], /^Error: You need to specify a 'num' argument when using the 'file' argument/);
+});
+
+// Issue 54: -generate, TLC's generator. A step makes one successor of the chosen action by random choices
+// (disjuncts, \E, x' \in S, x' \subseteq S) instead of all of them, and stops at the first one inside the
+// constraints. Every count, message and exit status below is real TLC's for the same files and options.
+spec('Gen', `EXTENDS Naturals, TLC
+VARIABLES x, n
+ASSUME TLCGet("config").mode = "generate" /\\ TLCGet("revision").timestamp >= 1663720820
+Init == x = 0 /\\ n = 0
+In == x' \\in 1..10 /\\ n' = n + 1
+Ex == (\\E v, w \\in 1..3 : x' = v + w) /\\ n' = n + 1
+Or == (x' = 1 \\/ x' = 2 \\/ x' = 3) /\\ n' = n + 1
+Sub == x' \\subseteq {1, 2} /\\ n' = n + 1
+Case == n' = n + 1 /\\ CASE n < 3 -> x' = 1 [] OTHER -> x' = 2
+CaseLast == n' = n + 1 /\\ x' = 1 /\\ CASE n < 3 -> TRUE [] OTHER -> TRUE
+None == n < 1
+Not5 == x # 5`, 'INIT Init\nNEXT In', 'INVARIANT Not5');
+for (const a of ['In', 'Ex', 'Or', 'Sub', 'Case', 'CaseLast']) {
+  fs.writeFileSync(path.join(dir, `Gen_${a}.cfg`), `INIT Init\nNEXT ${a}\n`);
+  fs.writeFileSync(path.join(dir, `Gen_${a}_None.cfg`), `INIT Init\nNEXT ${a}\nCONSTRAINT None\n`);
+}
+function generate(name: string, ...flags: string[]): Result & { code: number | null } {
+  const r = run(['-json', '-generate', ...flags, name], { EVERYSTATE_SIM_REPLAY: '1' });
+  return { ...JSON.parse(r.out.trim().split('\n').pop()!), code: r.code };
+}
+
+test('-generate: one successor a step, and the states TLC counts when the constraints refuse them', () => {
+  const count = (cfg: string) => {
+    const r = generate('Gen', 'num=3', '-depth', '20', '-seed', '7', '-deadlock', '-config', cfg + '.cfg');
+    assert.deepEqual([r.status, r.mode, r.traces], ['ok', 'generate', 3], cfg);
+    return r.generated;
+  };
+  // a state a step: the initial state and 3 behaviours of 20 steps
+  for (const a of ['In', 'Ex', 'Or', 'CaseLast']) assert.equal(count('Gen_' + a), 61, a);
+  // No successor is inside the constraint, so every choice is tried, once: 9 bindings of \E, 3 disjuncts.
+  assert.equal(count('Gen_Ex_None'), 1 + 3 * 9);
+  assert.equal(count('Gen_Or_None'), 1 + 3 * 3);
+  // TLC goes through the set of x' \in S and x' \subseteq S a second time, in order, when the random
+  // pass gave nothing: 2 * 10 elements and 2 * 4 subsets a behaviour
+  assert.equal(count('Gen_In_None'), 1 + 3 * 20);
+  assert.equal(count('Gen_Sub_None'), 1 + 3 * 8);
+  // the specification asks for the generator, as the statistics specifications do: not for -simulate
+  assert.equal(simulate('Gen', 'num=3', '-depth', '20', '-seed', '7', '-config', 'Gen_In.cfg').status, 'assumption');
+});
+
+test('-generate: invariants are checked on the states made; the same seed repeats the run', () => {
+  for (const seed of SEEDS) {
+    const r = generate('Gen', 'num=200', '-depth', '20', '-seed', String(seed));
+    assert.deepEqual([r.status, r.name, r.code, r.trace!.at(-1)!.state.x], ['invariant', 'Not5', 12, '5']);
+    assert.deepEqual(generate('Gen', 'num=200', '-depth', '20', '-seed', String(seed)), r);
+    // the violation DieHard has is found too, and the trace is a behaviour of the model
+    const d = generate('DieHard', 'num=5000', '-seed', String(seed));
+    assert.deepEqual([d.status, d.name], ['invariant', 'NotSolved']);
+    replay('DieHard', d);
+  }
+  assert.notDeepEqual(generate('Gen', 'num=200', '-depth', '20', '-seed', '1').trace, generate('Gen', 'num=200', '-depth', '20', '-seed', '2').trace);
+});
+
+test('-generate: text output and exit status follow TLC, also for the CASE its generator does not have', () => {
+  const text = (cfg: string) => {
+    const r = run(['-generate', 'num=3', '-depth', '20', '-seed', '7', '-deadlock', '-config', cfg, 'Gen']);
+    return { code: r.code, out: r.out.slice(r.out.indexOf('Finished computing initial states')).replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'TS').replace(/in \d+\w+ at/, 'in 00s at') };
+  };
+  assert.deepEqual(text('Gen_In.cfg'), {
+    code: 0,
+    out: 'Finished computing initial states: 1 distinct state generated at TS.\n' +
+      'Progress: 61 states checked, 3 traces generated (trace length: mean=20, var(x)=0, sd=0)\n' +
+      'The number of states generated: 61\nSimulation using seed 7 and aril 0\nFinished in 00s at (TS)\n',
+  });
+  assert.deepEqual(text('Gen_Case.cfg'), {
+    code: 255,
+    out: 'Finished computing initial states: 1 distinct state generated at TS.\n' +
+      'Error: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\n' +
+      'See the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.UnsupportedOperationException\n' +
+      ': Probabilistic evaluation of next-state relation not implemented for CASE yet.\n' +
+      'Error: The behavior up to this point is:\nState 1: <Init line 5, col 9 to line 5, col 22 of module Gen>\n/\\ n = 0\n/\\ x = 0\n\n' +
+      'The number of states generated: 1\nSimulation using seed 7 and aril 0\n' +
+      'Progress: 1 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)\nFinished in 00s at (TS)\n',
+  });
+  // the banner is the one of -simulate
+  assert.match(run(['-generate', 'num=3', '-seed', '7', '-config', 'Gen_In.cfg', 'Gen']).out, /\nRunning Random Simulation with seed 7 with 1 worker /);
+});
+
+// The set of a \E is evaluated once a step, as TLC evaluates it (what it prints is printed once: real TLC
+// prints these six lines for two behaviours of three steps), and a large one is not gone through to
+// take one binding from it.
+test('-generate: the sets of \\E are evaluated once, and not enumerated to choose from them', () => {
+  spec('GenOnce', `EXTENDS Naturals, TLC
+VARIABLES x, n
+Init == x = 0 /\\ n = 0
+Next == (\\E v, w \\in (IF PrintT(<<"set", n>>) THEN 1..3 ELSE {}), u \\in 1..3000000 : x' = v + w + u) /\\ n' = n + 1
+Big == x' \\in 1..3000000 /\\ n' = n + 1`, 'INIT Init\nNEXT Next', '');
+  const r = run(['-generate', 'num=2', '-depth', '3', '-seed', '5', 'GenOnce']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.out.split('\n').filter(l => l.startsWith('<<"set"')), [0, 1, 2, 0, 1, 2].map(n => `<<"set", ${n}>>`));
+  assert.match(r.out, /\nThe number of states generated: 7\n/);
+  fs.writeFileSync(path.join(dir, 'GenOnce_Big.cfg'), 'INIT Init\nNEXT Big\n');
+  const t0 = Date.now();
+  for (const cfg of ['GenOnce.cfg', 'GenOnce_Big.cfg']) assert.equal(generate('GenOnce', 'num=20', '-depth', '50', '-seed', '5', '-config', cfg).generated, 1001);
+  assert.ok(Date.now() - t0 < 20_000, `${Date.now() - t0} ms`);
+});
+
+// The random orders are TLC's (a linear congruential generator over the elements of a set, a prime stride
+// over disjuncts), because statistics over generated behaviours depend on them. With TLC's order of 0..4,
+// a step from x = 0 goes to 2 or 4 eight times in fifteen and to 1 or 3 seven times (real TLC on these files:
+// 4812, 5574, 4767, 5434 and 4832, 5498, 4667, 5543); an infix a \/ b \/ c is (a \/ b) \/ c, so c is
+// chosen half of the time (TLC: 1463, 1519, 3018 and 1537, 1510, 2953), a list a third (2015, 2012, 1973).
+test('-generate: the random choices have the distribution TLC gives them', () => {
+  const body = (next: string) => `EXTENDS Naturals, TLC\nVARIABLE x\nASSUME \\A i \\in 1..4 : TLCSet(i, 0)\nInit == x = 0\nNext == ${next}\nCount == x = 0 => TLCSet(x', TLCGet(x') + 1)\nPost == PrintT(<<"counts", TLCGet(1), TLCGet(2), TLCGet(3), TLCGet(4)>>)`;
+  const model = 'INIT Init\nNEXT Next\nACTION_CONSTRAINT Count\nPOSTCONDITION Post';
+  const counts = (name: string, ...flags: string[]) => /<<"counts", (\d+), (\d+), (\d+), (\d+)>>/.exec(run(['-generate', ...flags, '-seed', '1', name]).out)!.slice(1).map(Number);
+  spec('GenOrder', body("x' \\in 0..4 /\\ x' # x"), model, '');
+  const [c1, c2, c3, c4] = counts('GenOrder', 'num=1000', '-depth', '100');
+  const ratio = (c2 + c4) / (c1 + c3);
+  assert.ok(ratio > 1.08 && ratio < 1.21, `${[c1, c2, c3, c4]}`);
+  spec('GenInfix', body("(x' = 1 \\/ x' = 2 \\/ x' = 3) /\\ TRUE"), model, '');
+  const infix = counts('GenInfix', 'num=6000', '-depth', '1');
+  assert.ok(infix[0] > 1380 && infix[0] < 1620 && infix[1] > 1380 && infix[1] < 1620 && infix[2] > 2880 && infix[2] < 3120, `${infix}`);
+  spec('GenList', body("/\\ \\/ x' = 1\n           \\/ x' = 2\n           \\/ x' = 3\n        /\\ TRUE"), model, '');
+  const list = counts('GenList', 'num=6000', '-depth', '1');
+  assert.ok(list.slice(0, 3).every(c => c > 1880 && c < 2120), `${list}`);
 });
 
 test('the WebAssembly build makes the same random choices as the native binary', () => {

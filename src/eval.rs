@@ -497,6 +497,99 @@ pub static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub fn cdot_enabled() -> bool {
     CDOT.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// The primes TLC draws the strides of its random orders from (RandomGenerator.primes): the 1341
+/// primes from 1277011 to 1295953.
+fn gen_primes() -> &'static [u32] {
+    static PRIMES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    PRIMES.get_or_init(|| (1277011u32..=1295953).filter(|&p| (2..).take_while(|d| d * d <= p).all(|d| p % d != 0)).collect())
+}
+
+/// `-generate`: TLC's random order of the indices `0..n` of a set (EnumerableValue.SubsetEnumerator),
+/// a linear congruential generator of full period `m >= n` whose values from `n` on are skipped. The
+/// order is not a uniformly random one, and statistics over generated behaviours depend on which it
+/// is, so it is TLC's: `m` is the smallest number from max(n, 9) on that is neither a multiple of 4 nor
+/// square-free, the multiplier is the product of its prime factors plus 1, the increment a random prime.
+struct GenOrder {
+    n: u64,
+    m: u64,
+    a: u64,
+    c: u64,
+    x: u64,
+}
+impl GenOrder {
+    fn new(ev: &Evaluator, n: usize) -> GenOrder {
+        let mut m = n.max(9) as u64;
+        let a = loop {
+            let (mut rest, mut rad, mut square_free) = (m, 1u64, true);
+            let mut d = 2;
+            while d * d <= rest {
+                if rest % d == 0 {
+                    rad *= d;
+                    rest /= d;
+                    while rest % d == 0 {
+                        rest /= d;
+                        square_free = false;
+                    }
+                }
+                d += 1;
+            }
+            if m % 4 != 0 && !square_free {
+                break rad * rest + 1;
+            }
+            m += 1;
+        };
+        let x = ev.gen_below(n.max(1)) as u64;
+        GenOrder { n: n as u64, m, a, c: ev.gen_prime() as u64, x }
+    }
+    /// The next index; after `n` of them the order starts again.
+    fn next(&mut self) -> usize {
+        loop {
+            self.x = ((self.a as u128 * self.x as u128 + self.c as u128) % self.m as u128) as u64;
+            if self.x < self.n {
+                return self.x as usize;
+            }
+        }
+    }
+}
+/// `-generate`: the elements of a set by their index, for a `GenOrder` over them. An interval is
+/// not built for it; subsets that are made one at a time are all made here, as TLC makes them.
+enum GenElems<'a> {
+    Interval(i64, usize),
+    Kept(&'a [Value]),
+    Made(Vec<Value>),
+}
+impl<'a> GenElems<'a> {
+    fn of(s: &'a SetV) -> R<GenElems<'a>> {
+        if let SetK::Interval(lo, hi) = &s.k {
+            return Ok(GenElems::Interval(*lo, (hi - lo + 1).max(0) as usize));
+        }
+        Ok(match s.walk()? {
+            Elems::Kept(es) => GenElems::Kept(es),
+            walked => {
+                let mut v = vec![];
+                walked.until(&mut |x| {
+                    v.push(x.clone());
+                    Ok(false)
+                })?;
+                GenElems::Made(v)
+            }
+        })
+    }
+    fn len(&self) -> usize {
+        match self {
+            GenElems::Interval(_, n) => *n,
+            GenElems::Kept(es) => es.len(),
+            GenElems::Made(es) => es.len(),
+        }
+    }
+    fn get(&self, i: usize) -> Value {
+        match self {
+            GenElems::Interval(lo, _) => Value::Int(lo + i as i64),
+            GenElems::Kept(es) => es[i].clone(),
+            GenElems::Made(es) => es[i].clone(),
+        }
+    }
+}
 const NO_CDOT: &str = "The current version of TLC does not support action composition.  An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property.";
 
 pub fn ev() -> &'static Evaluator {
@@ -523,8 +616,8 @@ pub struct Stats {
     pub check_deadlock: Cell<bool>,
     pub stop_requested: Cell<bool>,
     pub active: Cell<bool>,
-    /// simulation mode: (trace depth, number of traces asked for or -1, seed, aril)
-    pub sim: Cell<Option<(i64, i64, i64, i64)>>,
+    /// simulation mode: (trace depth, number of traces asked for or -1, seed, aril, `-generate`)
+    pub sim: Cell<Option<(i64, i64, i64, i64, bool)>>,
     /// simulation mode: number of the behaviour being generated
     pub traces: Cell<i64>,
 }
@@ -607,6 +700,10 @@ pub struct Evaluator {
     /// a POSTCONDITION after a violation: the value of `CounterExample` (None: the empty graph)
     pub counterexample: RefCell<Option<Value>>,
     pub rng: Cell<u64>,
+    /// `-generate` (simulate.rs): the choices of an action are tried in a random order, and the enumeration
+    /// of its successors ends at the first one `gen_found` is set for (TLC: `nss.hasStates()`).
+    pub gen: Cell<bool>,
+    pub gen_found: Cell<bool>,
     pub(crate) at: Name,
     lambda: Name,
     enabled_mark: Name,
@@ -661,6 +758,8 @@ impl Evaluator {
             trace_at: RefCell::new(TraceAt::Unknown),
             counterexample: RefCell::new(None),
             rng: Cell::new(0x9E3779B97F4A7C15),
+            gen: Cell::new(false),
+            gen_found: Cell::new(false),
             at: name("@"),
             lambda: name("LAMBDA"),
             enabled_mark: name("\u{0}enabled"),
@@ -3000,6 +3099,9 @@ impl Evaluator {
                 }
                 K::And => return self.enum_conj(a, 0, ctx, k),
                 K::Or => {
+                    if self.generating() {
+                        return self.gen_or(a, e.junction, ctx, k);
+                    }
                     for d in a {
                         self.enumerate(d, ctx, k)?;
                     }
@@ -3018,6 +3120,12 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let sub = SetV::new(SetK::Subset(self.eval_set(&a[1], ctx)?));
+                            if self.generating() {
+                                self.gen_assign(&arr, tgt, &sub, k)?;
+                                if self.gen_found.get() {
+                                    return Ok(());
+                                }
+                            }
                             let es = sub.walk()?;
                             self.n_assigned.set(self.n_assigned.get() + 1);
                             let mut r = Ok(());
@@ -3074,6 +3182,12 @@ impl Evaluator {
                         let tgt = tgt as usize;
                         if arr.is_undef(tgt) {
                             let s = self.eval_set(&a[1], ctx)?;
+                            if self.generating() {
+                                self.gen_assign(&arr, tgt, &s, k)?;
+                                if self.gen_found.get() {
+                                    return Ok(());
+                                }
+                            }
                             // The filter of a set that is never built is not built here either, as in TLC
                             // (SetPredValue.elements): each element of that set is tested as it comes,
                             // with the variable unassigned as it is when a filter is enumerated first.
@@ -3141,6 +3255,9 @@ impl Evaluator {
             },
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
+                if !*forall && self.generating() {
+                    return self.gen_exists(bounds, body, ctx, k);
+                }
                 if !*forall {
                     self.walk_bindings(bounds, ctx, &mut |c| {
                         self.enumerate(body, c, k)?;
@@ -3163,6 +3280,10 @@ impl Evaluator {
                 return go(self, body, &ctxs, 0, k);
             }
             E::Case { arms, other } => {
+                if self.generating() {
+                    // TLC's generator has no CASE: java.lang.UnsupportedOperationException
+                    return Err(Box::new(Fail::Check { status: "generate-case", message: "Probabilistic evaluation of next-state relation not implemented for CASE yet.".into() }));
+                }
                 for (c, x) in arms {
                     if self.eval_bool(c, ctx)? {
                         return self.enumerate(x, ctx, k);
@@ -3202,6 +3323,145 @@ impl Evaluator {
             return k();
         }
         Ok(())
+    }
+
+    /// `-generate`, while the successors of an action are enumerated (not under ENABLED, which TLC
+    /// evaluates as always).
+    #[inline]
+    fn generating(&self) -> bool {
+        self.gen.get() && self.in_enabled.get() == 0 && !self.init_mode.get()
+    }
+
+    pub fn gen_below(&self, n: usize) -> usize {
+        let mut x = self.rng.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng.set(x);
+        ((x.wrapping_mul(0x2545F4914F6CDD1D) as u128 * n as u128) >> 64) as usize
+    }
+
+    /// One of the primes TLC takes the stride of a random order from.
+    pub fn gen_prime(&self) -> usize {
+        let primes = gen_primes();
+        primes[self.gen_below(primes.len())] as usize
+    }
+
+    /// `-generate`: the disjuncts in a random order (from a random one on, by a stride that is a random
+    /// prime, as TLC goes through them), until one has given the successor. A chain of infix `\/` is
+    /// kept as one node here but is nested to the left in TLC, which chooses between the last disjunct
+    /// and all the others first: `a \/ b \/ c` gives `c` half of the time.
+    fn gen_or(&self, items: &'static [Node], junction: bool, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+        let n = items.len();
+        let chain = n > 2 && !junction;
+        let alen = if chain { 2 } else { n };
+        let mut i = self.gen_below(alen);
+        let stride = self.gen_prime();
+        for _ in 0..alen {
+            match (chain, i) {
+                (true, 0) => self.gen_or(&items[..n - 1], false, ctx, k)?,
+                (true, _) => self.enumerate(&items[n - 1], ctx, k)?,
+                _ => self.enumerate(&items[i], ctx, k)?,
+            }
+            if self.gen_found.get() {
+                break;
+            }
+            i = (i + stride) % alen;
+        }
+        Ok(())
+    }
+
+    /// `-generate`: `\E` with the values of each bound variable in a random order (`GenOrder`), the
+    /// first variable changing fastest, until one binding has given the successor. Each set is
+    /// evaluated once, as for any `\E` (it may print or count), and no binding is made before its turn.
+    fn gen_exists(&self, bounds: &'static [Bound], body: N, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+        let mut sets: Vec<Rc<SetV>> = Vec::with_capacity(bounds.len());
+        for b in bounds {
+            match &b.set {
+                Some(set) => sets.push(self.eval_set(set, ctx)?),
+                None => return eval_err("TLC cannot handle unbounded quantification.".into()),
+            }
+        }
+        // one entry for each bound variable or tuple of them: its name or names, and the elements
+        let mut vars: Vec<(Option<Name>, Option<&'static [Name]>, GenElems)> = vec![];
+        for (b, s) in bounds.iter().zip(&sets) {
+            let set = b.set.as_ref().unwrap();
+            match (&b.tuple, &b.names) {
+                (Some(t), _) => vars.push((None, Some(t), self.at_node(GenElems::of(s), set)?)),
+                (None, names) => {
+                    for nm in names.iter().flatten() {
+                        vars.push((Some(*nm), None, self.at_node(GenElems::of(s), set)?));
+                    }
+                }
+            }
+        }
+        if vars.iter().any(|v| v.2.len() == 0) {
+            return Ok(());
+        }
+        // (an order comes round again after all its indices: `at` counts them)
+        let mut orders: Vec<GenOrder> = vars.iter().map(|v| GenOrder::new(self, v.2.len())).collect();
+        let mut index: Vec<usize> = orders.iter_mut().map(|o| o.next()).collect();
+        let mut at = vec![0usize; vars.len()];
+        loop {
+            let mut c = ctx.clone();
+            for (j, (name, tuple, es)) in vars.iter().enumerate().rev() {
+                let x = es.get(index[j]);
+                c = match tuple {
+                    Some(t) => self.bind_tuple(t, &x, &c)?,
+                    None => cons(name.unwrap(), x, &c),
+                };
+            }
+            self.enumerate(body, &c, k)?;
+            if self.gen_found.get() {
+                return Ok(());
+            }
+            let mut j = 0;
+            loop {
+                index[j] = orders[j].next();
+                at[j] += 1;
+                if at[j] < vars[j].2.len() {
+                    break;
+                }
+                at[j] = 0;
+                j += 1;
+                if j == vars.len() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// `-generate`: `x' \in S` with the elements of `S` in a random order (`GenOrder`), until one has
+    /// given the successor. (When none does, TLC goes through `S` once more in its usual order: the
+    /// caller does.)
+    fn gen_assign(&self, arr: &StateRef, tgt: usize, s: &SetV, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+        let test = s.unbuilt_filter();
+        let es = GenElems::of(match test {
+            Some(f) => &f.s,
+            None => s,
+        })?;
+        let mut order = GenOrder::new(self, es.len());
+        self.n_assigned.set(self.n_assigned.get() + 1);
+        let mut r = Ok(());
+        for _ in 0..es.len() {
+            let x = es.get(order.next());
+            r = (|| {
+                if let Some(f) = test {
+                    arr.set(tgt, Value::Undef);
+                    if !self.filter_test(f, &x)? {
+                        return Ok(());
+                    }
+                }
+                arr.set(tgt, self.settle(x)?);
+                k()
+            })();
+            if r.is_err() || self.gen_found.get() {
+                break;
+            }
+        }
+        arr.set(tgt, Value::Undef);
+        self.n_assigned.set(self.n_assigned.get() - 1);
+        r
     }
 
     pub(crate) fn enum_conj(&self, items: &'static [Node], i: usize, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {

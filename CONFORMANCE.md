@@ -24,6 +24,12 @@ generated and distinct state counts.
 - The script passes `-Dtlc2.tool.impl.Tool.cdot=true`, as the Examples CI does for TLC; two models
   need action composition.
 - Models up to 60 seconds: 161 of 161, measured before the last round of fixes and not repeated.
+- The manifests record no result for the three models of mode `generate` (DiningPhilosophers_stats,
+  SimTokenRing, SimKnuthYao), so the gate does not run them. They run with `-generate` and were compared with
+  TLC by hand: the same 1001 states for DiningPhilosophers_stats with `num=10`, and the same statistics within
+  sampling noise (the share of eating philosophers over 80,000 behaviours, the distribution of the steps to
+  stabilization in SimTokenRing over 5,000, the sides of the die in SimKnuthYao over 6,000).
+  `test/simulate.test.ts` holds what is deterministic in the mode.
 
 ## TLC's own `test-model` directory
 
