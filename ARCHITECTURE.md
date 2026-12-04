@@ -144,7 +144,9 @@ constructor not yet enumerated) and `Thunk` (a delayed argument, `eval::Lazy`).
 - Functions are kept in one canonical form: domain `1..n` is a `Tuple`, a non-empty domain of strings is
   a `Record` (field names sorted by string id), anything else is an `Fcn` with a sorted domain. Equality
   can therefore compare like with like. Use `make_fcn`, `make_fcn_from_pairs`, `make_record`; do not build
-  the variants by hand unless the form is known.
+  the variants by hand unless the form is known. Because every domain is sorted, `f @@ g` over keys that
+  are all integers or all strings is one merging pass (`make_fcn_merged`); any other keys are sorted, and
+  the sort words the error for keys that cannot be compared.
 - A set (`SetV`) is either `SetK::Enum` (a sorted, duplicate-free vector) or symbolic: an interval,
   `SUBSET S`, `[S -> T]`, a record set, a product, `Seq(S)`, `Nat` / `Int` / `STRING`, and TLC's lazy
   union, intersection, difference and filter. `elems()` enumerates a symbolic set once and caches the

@@ -2078,5 +2078,10 @@
   "exit": 13,
   "generated": 13081,
   "distinct": 5000
+ },
+ "function-merge": {
+  "exit": 0,
+  "generated": 14989,
+  "distinct": 6553
  }
 }
