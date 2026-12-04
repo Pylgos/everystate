@@ -88,19 +88,6 @@ impl Table {
         tag & !0xFFFF_FFFF == self.epoch
     }
 
-    /// Whether `v` is canonical as it is: `canon` would return a copy of it.
-    #[inline]
-    fn is_canon(&self, v: &Value) -> bool {
-        match v {
-            Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => true,
-            Value::Tuple(t) => self.is_mine(t.canon.get()),
-            Value::Record(r) => self.is_mine(r.canon.get()),
-            Value::Fcn(f) => self.is_mine(f.canon.get()),
-            Value::Set(s) => self.is_mine(s.canon.get()),
-            _ => false,
-        }
-    }
-
     /// The canonical value equal to `v`, interning it (and its children) if needed.
     fn canon(&mut self, v: &Value) -> Option<Value> {
         match v {
@@ -119,11 +106,6 @@ impl Table {
     fn canon_all(&mut self, vs: &[Value]) -> Option<Option<Vec<Value>>> {
         let mut out: Option<Vec<Value>> = None;
         for (i, x) in vs.iter().enumerate() {
-            // most elements are canonical already (numbers, the parts a state shares with its parent):
-            // those are looked at, not copied
-            if out.is_none() && self.is_canon(x) {
-                continue;
-            }
             let c = self.canon(x)?;
             if out.is_none() && !ident_child(&c, x) {
                 out = Some(vs[..i].to_vec());
