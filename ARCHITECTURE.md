@@ -23,7 +23,7 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    ├─ checker.rs          exhaustive breadth-first search (one thread)
    │    └ par.rs          the same search on several threads (-workers N)
    ├─ liveness.rs         temporal properties, on the state graph the search recorded
-   ├─ simulate.rs         -simulate: random behaviours
+   ├─ simulate.rs         -simulate, -generate: random behaviours
    └─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
 
 eval.rs (tree-walker), compile.rs (compiled plans), stepcache.rs: how successors and predicates are computed
@@ -106,7 +106,7 @@ the string table and the settings as well as for the memory.
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |
 | `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
 | `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the predicates evaluated during the search so that the states need not be kept (`LivePlan`, `LiveBits`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
-| `src/simulate.rs` | `-simulate`: random behaviours with a seeded generator. |
+| `src/simulate.rs` | `-simulate` and `-generate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns): states, what Print and PrintT print, and the values in the messages that are worded as TLC's (`pfmt`). |
 | `src/tlcstrings.rs` | The strings TLC has in its table besides a specification's own, in its order: its built-in tables and the tokens of its standard modules (see "String order"). |
@@ -451,6 +451,29 @@ traces are the same with any number of workers. There are two ways:
   finds first. The main thread then only numbers the new states and appends their parents.
 
 Simulation and conformance use `Checker::successors` or `Evaluator::enumerate` directly.
+
+`-generate` (TLC's `Tool.PROBABILISTIC`) is `-simulate` with another way of taking a step, and the two
+parts of it must stay in step:
+
+- `Evaluator::enumerate` with `gen` set tries the choices of an action in a random order and returns as
+  soon as `gen_found` is set: the disjuncts of `\/` (`gen_or`), the bindings of `\E` (`gen_exists`), the
+  elements of `x' \in S` and `x' \subseteq S` (`gen_assign`). The orders are built as TLC builds them
+  (`GenOrder`: its linear congruential generator over the indices of a set, whose elements `GenElems`
+  gives by index, so that a set is evaluated once and an interval is not built to take one element of
+  it; a random prime stride over disjuncts, and in simulate.rs over the actions), and an infix chain `a \/ b \/ c`, which the parser keeps
+  as one node, is taken as `(a \/ b) \/ c`. This is not cosmetic: none of these orders is a uniformly
+  random one, and a statistic over generated behaviours moves by a percent or more with another scheme
+  (measured on DiningPhilosophers_stats of tlaplus/Examples). Things TLC does that look like accidents are
+  kept because they are counted or printed: after a random pass over `S` that gave no successor it goes
+  through `S` again in order, and a `CASE` reached before every variable is assigned is its
+  `UnsupportedOperationException`. `ENABLED` is not affected (`generating()`).
+- `Sim::generate_successor` (simulate.rs) passes `enumerate` a callback that checks each successor as it
+  is made (`check_successor`: invariants, action properties, constraints, the same function `-simulate`
+  calls after the enumeration) and sets `gen_found` for the first one inside the constraints. The checks
+  evaluate predicates in other states in the middle of an enumeration, so the callback puts back what
+  the enumeration relies on (the two states, `n_assigned`, `prime_depth`, `call_depth`, the level) and
+  clears `gen` while they run. Anything new that `enumerate` keeps in the evaluator across a call of its
+  continuation has to be put back there too.
 
 ## Which states are kept
 

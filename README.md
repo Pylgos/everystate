@@ -28,7 +28,8 @@ Find race conditions, deadlocks and lost updates in your design before they reac
 
 - Safety and liveness checking, fairness, symmetry, `VIEW`, `ALIAS`.
 - TLC-compatible text output, exit codes, `-tool` framing and `-dump`.
-- Random simulation (`-simulate`) for models too large to enumerate, with seeded, reproducible runs.
+- Random simulation (`-simulate`) for models too large to enumerate, with seeded, reproducible runs, and
+  TLC's generator (`-generate`) for statistics over random behaviours.
 - Trace conformance (`everystate conform`): check a log of the real system against the spec.
 - Parallel search (`-workers N`) with results identical to one worker.
 - States in memory, or in a SQLite database (`-store sqlite:FILE`; from JavaScript, a Durable Object's storage).
@@ -205,6 +206,16 @@ generated behaviour violates a property. Without `num=` it runs until it finds a
 does; with `-json` it stops after 1000 behaviours. Every run prints its seed; pass it back with
 `-seed` to repeat the run exactly. From JavaScript:
 `check({ root, modules, config, simulate: { traces: 10000, seed: 1 } })`.
+
+`-generate` takes the same options and prints the same output, but makes each step differently, as
+TLC's generator does: instead of computing every successor of the chosen action it makes one, choosing
+at random at each `\/`, `\E` and `x' \in S` of the action, and goes on to another choice only when a
+successor is outside the constraints. Only the states it makes are checked, so it is the mode for
+collecting statistics over many behaviours (`TLCGet("config").mode` is `"generate"`, which such
+specifications assume), not a substitute for `-simulate`. The choices have the distribution TLC gives
+them, down to its quirks: an infix `a \/ b \/ c` is `(a \/ b) \/ c`, so `c` is taken half of the time
+(write the disjuncts as a list for a third each), and a `CASE` that assigns variables is the error it is
+in TLC.
 
 Two differences from TLC: a deadlock is reported only for a state with no successor (TLC's
 simulator also reports one when a `CONSTRAINT` excludes every successor), and a state predicate

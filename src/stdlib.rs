@@ -1149,10 +1149,10 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
         "diameter" => Value::Int(st.diameter.get()),
         "duration" => Value::Int(0),
         "config" if st.sim.get().is_some() => {
-            let (depth, traces, seed, aril) = st.sim.get().unwrap();
+            let (depth, traces, seed, aril, generate) = st.sim.get().unwrap();
             make_record(
                 &ids(&["mode", "depth", "deadlock", "worker", "traces", "seed", "aril", "sched"]),
-                vec![mk_str("simulate"), Value::Int(depth), Value::Bool(st.check_deadlock.get()), Value::Int(1), Value::Int(traces), mk_str(&seed.to_string()), mk_str(&aril.to_string()), mk_str("random")],
+                vec![mk_str(if generate { "generate" } else { "simulate" }), Value::Int(depth), Value::Bool(st.check_deadlock.get()), Value::Int(1), Value::Int(traces), mk_str(&seed.to_string()), mk_str(&aril.to_string()), mk_str("random")],
             )
         }
         "stats" if st.sim.get().is_some() => make_record(
@@ -1175,7 +1175,9 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
             &ids(&["distinct", "generated", "queue", "diameter", "duration"]),
             vec![Value::Int(st.distinct.get()), Value::Int(st.generated.get()), Value::Int(st.queue.get()), Value::Int(st.diameter.get()), Value::Int(0)],
         ),
-        "revision" => make_record(&ids(&["tag", "count", "timestamp", "date", "calver"]), vec![mk_str("development"), Value::Int(0), Value::Int(0), mk_str(""), mk_str("everystate")]),
+        // The timestamp is that of the TLC build everystate follows (README, "Which TLC"): specifications
+        // require a TLC that is recent enough with `TLCGet("revision").timestamp >= ...`.
+        "revision" => make_record(&ids(&["tag", "count", "timestamp", "date", "calver"]), vec![mk_str("development"), Value::Int(0), Value::Int(1794003837), mk_str(""), mk_str("everystate")]),
         "spec" => {
             let f = ev.spec_info.borrow();
             match f.as_ref() {
